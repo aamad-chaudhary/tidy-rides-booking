@@ -1,0 +1,19 @@
+# Tidy Rides product requirements
+
+Tidy Rides needs a booking and operations platform for car seat and stroller cleaning. The application opens into booking and also offers an embeddable form and role-specific portals.
+
+## Booking
+
+Follow the supplied BookingKoala-structured HTML. Keep service area, service option, frequency, item quantities, extras, pickup date and time, customer details, notes and payment in one flow with a live summary. Use the cream background, forest green accents and a desktop summary column. Stack the layout on narrow screens and keep inputs keyboard-accessible.
+
+Validate the ZIP and selected window before confirmation. Recalculate price on the server and preserve the accepted line items on the booking. Offer only configured services, frequencies and payment methods. Capture notification consent separately. Cash and card availability, taxes, recurring service behavior and legal copy need business configuration before production use.
+
+## Portals
+
+- Admins configure the catalog and service areas, publish available windows, manage shifts and assign and review jobs.
+- Employees view their shifts and assigned jobs and update job progress.
+- Customers view their own bookings and payment history and request eligible changes.
+
+## Release criteria
+
+Bookings work standalone and on approved embed origins. Concurrent requests respect capacity. An employee cannot access another employee's jobs and a customer cannot access another customer's bookings. Card payments and notifications are verified with provider test credentials before enabling live traffic.
