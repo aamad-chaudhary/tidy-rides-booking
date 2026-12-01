@@ -1,0 +1,25 @@
+import type { NextConfig } from "next";
+
+const embedOrigins = (process.env.BOOKING_EMBED_ORIGINS ?? "").split(",")
+  .map((value) => value.trim()).filter(Boolean).map((value) => {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.origin !== value) {
+      throw new Error("BOOKING_EMBED_ORIGINS must contain exact HTTPS origins");
+    }
+    return url.origin;
+  });
+
+const config: NextConfig = {
+  async headers() {
+    const framePolicy = (source: string, ancestors: string) => ({
+      source,
+      headers: [{ key: "Content-Security-Policy", value: "frame-ancestors " + ancestors }],
+    });
+    return [
+      framePolicy("/:path*", "'none'"),
+      framePolicy("/embed/book", embedOrigins.join(" ") || "'none'"),
+    ];
+  },
+};
+
+export default config;
