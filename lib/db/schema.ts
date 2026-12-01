@@ -3,7 +3,10 @@ import { boolean, char, check, index, integer, jsonb, pgEnum, pgTable, text, tim
 
 export const catalogKind = pgEnum("catalog_kind", ["service", "frequency", "item", "extra"]);
 export const role = pgEnum("role", ["admin", "employee", "customer"]);
-export const bookingStatus = pgEnum("booking_status", ["confirmed", "in_progress", "completed", "cancelled"]);
+export const bookingStatus = pgEnum("booking_status", ["awaiting_payment", "confirmed", "in_progress", "completed", "cancelled"]);
+
+export const paymentMethod = pgEnum("payment_method", ["cash", "card"]);
+export const paymentStatus = pgEnum("payment_status", ["due", "pending", "paid", "expired", "partially_refunded", "refunded"]);
 
 export const users = pgTable("users", {
   id: uuid().defaultRandom().primaryKey(),
@@ -19,9 +22,11 @@ export const catalog = pgTable("catalog", {
   price: integer().notNull(),
   maxQuantity: integer("max_quantity").notNull().default(1),
   active: boolean().notNull().default(true),
+  repeatMonths: integer("repeat_months").notNull().default(0),
   sortOrder: integer("sort_order").notNull().default(0),
 }, (table) => [
   check("catalog_price_nonnegative", sql`${table.price} >= 0`),
+  check("catalog_repeat_months", sql`${table.repeatMonths} between 0 and 120 and (${table.kind} = 'frequency' or ${table.repeatMonths} = 0)`),
   check("catalog_quantity_positive", sql`${table.maxQuantity} > 0`),
 ]);
 
@@ -61,6 +66,16 @@ export const bookings = pgTable("bookings", {
   lines: jsonb().$type<BookingLine[]>().notNull(),
   currency: char({ length: 3 }).notNull(),
   total: integer().notNull(),
+  tax: integer().notNull().default(0),
+  repeatMonths: integer("repeat_months").notNull().default(0),
+  nextCleaningAt: timestamp("next_cleaning_at", { withTimezone: true }),
+  paymentMethod: paymentMethod("payment_method").notNull().default("cash"),
+  paymentStatus: paymentStatus("payment_status").notNull().default("due"),
+  paidAt: timestamp("paid_at", { withTimezone: true }),
+  refundedAmount: integer("refunded_amount").notNull().default(0),
+  checkoutExpiresAt: timestamp("checkout_expires_at", { withTimezone: true }),
+  stripeSessionId: text("stripe_session_id").unique(),
+  stripePaymentIntent: text("stripe_payment_intent").unique(),
   termsUrl: text("terms_url").notNull(),
   smsConsent: boolean("sms_consent").notNull(),
   status: bookingStatus().notNull().default("confirmed"),

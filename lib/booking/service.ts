@@ -1,14 +1,19 @@
 import { createHash } from "node:crypto";
-import { and, asc, count, eq, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@/lib/db";
-import { appointmentWindows, bookings, catalog, serviceAreas, type BookingLine } from "@/lib/db/schema";
+import { appointmentWindows, bookings, catalog, serviceAreas, users, type BookingLine } from "@/lib/db/schema";
+import { taxFor } from "./price";
 import { bookingConfig } from "./config";
+import { paymentMethods, checkout } from "@/lib/integrations/payments";
+import { queueNotification } from "@/lib/integrations/notifications";
+import { smsEnabled } from "@/lib/integrations/providers";
 
 const uuid = z.uuid();
 export const coverageQuery = z.object({ zip: z.string().regex(/^\d{5}$/), serviceId: uuid });
 export const bookingInput = coverageQuery.extend({
   requestId: uuid,
+  paymentMethod: z.enum(["cash", "card"]).optional(),
   windowId: uuid,
   frequencyId: uuid,
   items: z.array(z.object({ id: uuid, quantity: z.number().int().positive() })).min(1).max(100),
@@ -55,16 +60,20 @@ export async function listWindows({ zip, serviceId }: z.infer<typeof coverageQue
 
 export async function reserve(input: z.infer<typeof bookingInput>) {
   const config = bookingConfig();
-  if (!config || process.env.BOOKING_ALLOW_CASH !== "true") throw new BookingError("Booking is currently unavailable.", 503);
+  const method = input.paymentMethod ?? "cash";
+  if (!config || !paymentMethods()[method]) throw new BookingError("That payment method is currently unavailable.", 503);
+  if (input.smsConsent && (!smsEnabled() || !/^\+[1-9]\d{7,14}$/.test(input.phone))) {
+    throw new BookingError("Enter an international phone number with a country code to receive SMS.", 422);
+  }
   const requestHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
 
-  return getDb().transaction(async (tx) => {
+  const booking = await getDb().transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${input.requestId}, 0))`);
-    const [prior] = await tx.select({ id: bookings.id, hash: bookings.requestHash }).from(bookings)
+    const [prior] = await tx.select().from(bookings)
       .where(eq(bookings.requestId, input.requestId));
     if (prior) {
-      if (prior.hash !== requestHash) throw new BookingError("Refresh the form before submitting another booking.", 409);
-      return { id: prior.id };
+      if (prior.requestHash !== requestHash) throw new BookingError("Refresh the form before submitting another booking.", 409);
+      return prior;
     }
     if (config.termsUrl !== input.termsUrl) throw new BookingError("The terms have changed. Reload the form to review them.", 409);
 
@@ -101,14 +110,39 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
       }
       return { id, name: row.name, quantity, unitPrice: row.price };
     });
-    const total = lines.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
+    const subtotal = lines.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
+    if (!Number.isSafeInteger(subtotal) || subtotal > 2147483647) throw new BookingError("The total exceeds the supported amount.", 422);
+    const tax = taxFor(subtotal, config.taxBasisPoints);
+    const total = subtotal + tax;
+    const repeatMonths = catalogById.get(input.frequencyId)!.repeatMonths;
     if (total !== input.expectedTotal) throw new BookingError("The price changed. Reload the form to review it.", 409);
 
+    const card = method === "card";
+    if (card && (total === 0 || window.startsAt.getTime() < Date.now() + 46 * 60_000)) {
+      throw new BookingError("Card checkout requires a positive total and a later appointment. Choose another option.", 422);
+    }
+    const [customer] = await tx.select({ id: users.id }).from(users).where(and(
+      eq(users.email, input.email), eq(users.role, "customer"), isNotNull(users.emailVerifiedAt),
+    ));
     const [created] = await tx.insert(bookings).values({
+      customerId: customer?.id,
+      paymentMethod: method,
+      paymentStatus: card ? "pending" : "due",
+      status: card ? "awaiting_payment" : "confirmed",
+      checkoutExpiresAt: card ? new Date(Date.now() + 45 * 60_000) : null,
       requestId: input.requestId, requestHash, windowId: window.id,
       name: input.name, email: input.email, phone: input.phone, address: input.address, notes: input.notes,
-      currency: config.currency, termsUrl: input.termsUrl, total, lines, smsConsent: input.smsConsent,
-    }).returning({ id: bookings.id });
+      currency: config.currency, termsUrl: input.termsUrl, total, tax, repeatMonths, lines, smsConsent: input.smsConsent,
+    }).returning();
+    if (!card) await queueNotification(tx, created, "confirmed", "Your Tidy Rides cleaning is booked.");
     return created;
   });
+
+  if (booking.paymentMethod === "cash") return { id: booking.id, status: booking.status };
+  const checkoutUrl = await checkout(booking);
+  const [current] = await getDb().select({ status: bookings.status }).from(bookings).where(eq(bookings.id, booking.id));
+  if (!checkoutUrl && current.status !== "confirmed") {
+    throw new BookingError("This checkout is no longer available. Start a new booking.", 410);
+  }
+  return { id: booking.id, status: current.status, checkoutUrl };
 }

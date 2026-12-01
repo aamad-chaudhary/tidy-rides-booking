@@ -1,0 +1,270 @@
+import { and, asc, count, desc, eq, gt, gte, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { z } from "zod";
+import { getDb } from "@/lib/db";
+import { appointmentWindows, bookings, catalog, serviceAreas, users } from "@/lib/db/schema";
+import { changes, shifts } from "@/lib/db/operations";
+import { queueNotification } from "@/lib/integrations/notifications";
+import { stripeClient } from "@/lib/integrations/payments";
+import { nextCleaning } from "@/lib/booking/recurrence";
+import { appOrigin } from "@/lib/integrations/providers";
+import { businessTime } from "./time";
+
+const uuid = z.uuid();
+const zip = z.string().regex(/^\d{5}$/);
+const quantity = z.coerce.number().int().min(1).max(2147483647);
+const date = z.string().max(40).transform((value, ctx) => {
+  try { return businessTime(value); } catch {
+    ctx.addIssue({ code: "custom", message: "Choose a valid, unambiguous time." });
+    return z.NEVER;
+  }
+});
+const range = { startsAt: date, endsAt: date };
+const schemas = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("catalog"), id: uuid.or(z.literal("")).optional(),
+    kind: z.enum(["service", "frequency", "item", "extra"]), name: z.string().trim().min(1).max(120),
+    price: z.coerce.number().int().min(0).max(2147483647), maxQuantity: quantity, repeatMonths: z.coerce.number().int().min(0).max(120).default(0), sortOrder: z.coerce.number().int().min(0).max(2147483647), active: z.boolean() }),
+  z.object({ action: z.literal("area"), zip, active: z.boolean() }),
+  z.object({ action: z.literal("window"), zip, serviceId: uuid, capacity: quantity, ...range }),
+  z.object({ action: z.literal("window-settings"), id: uuid, capacity: quantity, active: z.boolean() }),
+  z.object({ action: z.literal("employee"), email: z.string().trim().toLowerCase().pipe(z.email().max(254)) }),
+  z.object({ action: z.literal("shift"), employeeId: uuid, ...range }),
+  z.object({ action: z.literal("remove-shift"), id: uuid }),
+  z.object({ action: z.literal("assign"), bookingId: uuid, employeeId: uuid.or(z.literal("")) }),
+  z.object({ action: z.literal("progress"), bookingId: uuid, status: z.enum(["in_progress", "completed"]) }),
+  z.object({ action: z.literal("cash-received"), bookingId: uuid }),
+  z.object({ action: z.literal("cancel"), bookingId: uuid, reason: z.string().trim().min(1).max(500) }),
+  z.object({ action: z.literal("refund"), bookingId: uuid }),
+  z.object({ action: z.literal("change"), bookingId: uuid, windowId: uuid.or(z.literal("")), reason: z.string().trim().min(1).max(500) }),
+  z.object({ action: z.literal("decision"), id: uuid, decision: z.enum(["approved", "declined"]) }),
+]);
+export class PortalError extends Error {
+  constructor(message: string, readonly status = 409) { super(message); }
+}
+
+type User = typeof users.$inferSelect;
+const adminActions = new Set(["catalog", "area", "window", "window-settings", "employee", "shift", "remove-shift", "assign", "cash-received", "cancel", "refund", "decision"]);
+
+function ownedBy(user: User) {
+  return or(eq(bookings.customerId, user.id), user.emailVerifiedAt
+    ? and(isNull(bookings.customerId), eq(bookings.email, user.email)) : undefined);
+}
+
+export function portalBookings(user: User, limit = 50, offset = 0) {
+  const filter = user.role === "employee" ? eq(bookings.employeeId, user.id)
+    : user.role === "customer" ? ownedBy(user) : undefined;
+  return getDb().select({ booking: bookings, window: appointmentWindows }).from(bookings)
+    .innerJoin(appointmentWindows, eq(bookings.windowId, appointmentWindows.id)).where(filter)
+    .orderBy(desc(appointmentWindows.startsAt), asc(bookings.id)).limit(limit).offset(offset);
+}
+
+export async function applyOperation(user: User, raw: unknown) {
+  const parsed = schemas.safeParse(raw);
+  if (!parsed.success) throw new PortalError("Check the submitted fields and try again.", 400);
+  const input = parsed.data;
+  if (adminActions.has(input.action) && user.role !== "admin" ||
+      input.action === "progress" && user.role === "customer" ||
+      input.action === "change" && user.role !== "customer") throw new PortalError("Access denied.", 403);
+  if ("startsAt" in input && (input.startsAt >= input.endsAt || input.startsAt <= new Date())) {
+    throw new PortalError("Choose a future start time and a later end time.", 400);
+  }
+
+  return getDb().transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('tidy-operations', 0))`);
+    const [actor] = await tx.select({ role: users.role }).from(users).where(eq(users.id, user.id)).for("share");
+    if (!actor || actor.role !== user.role) throw new PortalError("Sign in again to continue.", 403);
+    const db = tx;
+    switch (input.action) {
+      case "catalog": {
+        const { action: _, id, ...values } = input;
+        if (values.kind !== "frequency" && values.repeatMonths) throw new PortalError("Only frequency entries can set a reminder interval.", 400);
+        if (id) {
+          const [updated] = await db.update(catalog).set(values).where(and(eq(catalog.id, id), eq(catalog.kind, values.kind))).returning();
+          if (!updated) throw new PortalError("Catalog entry was not found or its type changed.");
+        } else await db.insert(catalog).values(values);
+        break;
+      }
+      case "area":
+        await db.insert(serviceAreas).values({ zip: input.zip, active: input.active })
+          .onConflictDoUpdate({ target: serviceAreas.zip, set: { active: input.active } });
+        break;
+      case "window": {
+        const [area] = await db.select().from(serviceAreas).where(and(eq(serviceAreas.zip, input.zip), eq(serviceAreas.active, true)));
+        const [service] = await db.select().from(catalog).where(and(eq(catalog.id, input.serviceId), eq(catalog.kind, "service"), eq(catalog.active, true)));
+        if (!area || !service) throw new PortalError("Choose an active ZIP and service.");
+        const [overlapping] = await db.select({ id: appointmentWindows.id }).from(appointmentWindows).where(and(
+          eq(appointmentWindows.zip, input.zip), eq(appointmentWindows.serviceId, input.serviceId),
+          lt(appointmentWindows.startsAt, input.endsAt), gt(appointmentWindows.endsAt, input.startsAt),
+        )).limit(1);
+        if (overlapping) throw new PortalError("A window already overlaps this time for that ZIP and service.");
+        const { action: _, ...values } = input;
+        await db.insert(appointmentWindows).values(values);
+        break;
+      }
+      case "window-settings": {
+        const [window] = await db.select().from(appointmentWindows).where(eq(appointmentWindows.id, input.id)).for("update");
+        if (!window) throw new PortalError("Appointment window was not found.", 404);
+        const [{ occupied }] = await db.select({ occupied: count() }).from(bookings).where(and(
+          eq(bookings.windowId, window.id), ne(bookings.status, "cancelled"),
+        ));
+        if (input.capacity < occupied) throw new PortalError("Capacity must cover existing bookings.");
+        await db.update(appointmentWindows).set({ capacity: input.capacity, active: input.active }).where(eq(appointmentWindows.id, window.id));
+        break;
+      }
+      case "employee": {
+        const [existing] = await db.select().from(users).where(eq(users.email, input.email));
+        if (existing?.role === "employee") break;
+        if (existing) throw new PortalError("This email already belongs to another account role.");
+        if (!(await db.insert(users).values({ email: input.email, role: "employee" }).onConflictDoNothing().returning()).length) {
+          throw new PortalError("This email was just registered.");
+        }
+        break;
+      }
+      case "shift": {
+        const [employee] = await db.select().from(users).where(and(eq(users.id, input.employeeId), eq(users.role, "employee")));
+        if (!employee) throw new PortalError("Choose an employee.");
+        const [overlap] = await db.select({ id: shifts.id }).from(shifts).where(and(
+          eq(shifts.employeeId, employee.id), lt(shifts.startsAt, input.endsAt), gt(shifts.endsAt, input.startsAt),
+        )).limit(1);
+        if (overlap) throw new PortalError("This employee already has a shift at that time.");
+        await db.insert(shifts).values({ employeeId: employee.id, startsAt: input.startsAt, endsAt: input.endsAt });
+        break;
+      }
+      case "remove-shift": {
+        const [shift] = await db.select().from(shifts).where(eq(shifts.id, input.id));
+        if (!shift) throw new PortalError("Shift was not found.", 404);
+        if (shift.startsAt <= new Date()) throw new PortalError("Only upcoming shifts can be removed.");
+        const [job] = await db.select({ id: bookings.id }).from(bookings)
+          .innerJoin(appointmentWindows, eq(appointmentWindows.id, bookings.windowId)).where(and(
+            eq(bookings.employeeId, shift.employeeId), ne(bookings.status, "cancelled"),
+            lt(appointmentWindows.startsAt, shift.endsAt), gt(appointmentWindows.endsAt, shift.startsAt),
+          )).limit(1);
+        if (job) throw new PortalError("Unassign or move the employee's jobs before removing this shift.");
+        await db.delete(shifts).where(eq(shifts.id, shift.id));
+        break;
+      }
+      case "assign": {
+        const [booking] = await db.select().from(bookings).where(eq(bookings.id, input.bookingId)).for("update");
+        if (!booking || booking.status !== "confirmed") throw new PortalError("Only confirmed bookings can be assigned.");
+        const [window] = await db.select().from(appointmentWindows).where(eq(appointmentWindows.id, booking.windowId));
+        if (window.endsAt <= new Date()) throw new PortalError("This appointment has already ended.");
+        if (input.employeeId) {
+          const employeeId = input.employeeId;
+          const [shift] = await db.select({ id: shifts.id }).from(shifts).innerJoin(users, eq(users.id, shifts.employeeId)).where(and(
+            eq(shifts.employeeId, employeeId), eq(users.role, "employee"),
+            lte(shifts.startsAt, window.startsAt), gte(shifts.endsAt, window.endsAt),
+          )).limit(1);
+          if (!shift) throw new PortalError("The employee needs a shift covering the whole appointment.");
+          const [conflict] = await db.select({ id: bookings.id }).from(bookings)
+            .innerJoin(appointmentWindows, eq(bookings.windowId, appointmentWindows.id)).where(and(
+              eq(bookings.employeeId, employeeId), ne(bookings.id, booking.id),
+              or(eq(bookings.status, "confirmed"), eq(bookings.status, "in_progress")),
+              lt(appointmentWindows.startsAt, window.endsAt), gt(appointmentWindows.endsAt, window.startsAt),
+            )).limit(1);
+          if (conflict) throw new PortalError("The employee has another job during this window.");
+        }
+        await db.update(bookings).set({ employeeId: input.employeeId || null }).where(eq(bookings.id, booking.id));
+        break;
+      }
+      case "progress": {
+        const prior = input.status === "in_progress" ? "confirmed" : "in_progress";
+        const [updated] = await db.update(bookings).set({ status: input.status }).where(and(
+          eq(bookings.id, input.bookingId), eq(bookings.status, prior),
+          user.role === "employee" ? eq(bookings.employeeId, user.id) : undefined,
+        )).returning();
+        if (!updated) throw new PortalError("This job is unavailable or has already changed.");
+        await queueNotification(tx, updated, input.status, input.status === "completed" ? "Your cleaning is complete." : "Your cleaning is in progress.");
+        if (input.status === "completed" && updated.repeatMonths) {
+          const [window] = await db.select().from(appointmentWindows).where(eq(appointmentWindows.id, updated.windowId));
+          const next = nextCleaning(window.startsAt, updated.repeatMonths, process.env.BOOKING_TIME_ZONE || "UTC");
+          await db.update(bookings).set({ nextCleaningAt: next }).where(eq(bookings.id, updated.id));
+          const origin = appOrigin();
+          await queueNotification(tx, updated, "repeat_reminder",
+            "It is time to book your next Tidy Rides cleaning." + (origin ? " Book at " + origin + "/book." : ""), next);
+        }
+        break;
+      }
+      case "cash-received": {
+        const [updated] = await db.update(bookings).set({ paymentStatus: "paid", paidAt: new Date() }).where(and(
+          eq(bookings.id, input.bookingId), eq(bookings.paymentMethod, "cash"), eq(bookings.paymentStatus, "due"),
+          ne(bookings.status, "cancelled"),
+        )).returning();
+        if (!updated) throw new PortalError("This booking has no outstanding cash payment.");
+        await queueNotification(tx, updated, "cash_received", "We recorded your cash payment.");
+        break;
+      }
+      case "cancel": {
+        const [booking] = await db.update(bookings).set({ status: "cancelled", employeeId: null }).where(and(
+          eq(bookings.id, input.bookingId), eq(bookings.status, "confirmed"),
+        )).returning();
+        if (!booking) throw new PortalError("Only confirmed bookings can be cancelled.");
+        await db.update(changes).set({ status: "declined" }).where(and(eq(changes.bookingId, booking.id), eq(changes.status, "pending")));
+        await queueNotification(tx, booking, "cancelled", "Tidy Rides cancelled your appointment. " + input.reason);
+        break;
+      }
+      case "refund": {
+        const [booking] = await db.select().from(bookings).where(and(
+          eq(bookings.id, input.bookingId), eq(bookings.status, "cancelled"), eq(bookings.paymentMethod, "card"),
+          or(eq(bookings.paymentStatus, "paid"), eq(bookings.paymentStatus, "partially_refunded")),
+        )).for("update");
+        if (!booking?.stripePaymentIntent || booking.refundedAmount >= booking.total) {
+          throw new PortalError("This booking has no remaining card payment to refund.");
+        }
+        const refund = await stripeClient().refunds.create({
+          payment_intent: booking.stripePaymentIntent,
+          amount: booking.total - booking.refundedAmount,
+        }, { idempotencyKey: "refund/" + booking.id + "/" + booking.refundedAmount });
+        if (refund.status === "failed" || refund.status === "canceled") {
+          throw new PortalError("Stripe did not complete this refund. Check the payment in Stripe.");
+        }
+        break;
+      }
+      case "change": {
+        const [booking] = await db.select().from(bookings).where(and(
+          eq(bookings.id, input.bookingId), ownedBy(user), eq(bookings.status, "confirmed"),
+        )).for("update");
+        if (!booking) throw new PortalError("This booking is unavailable for changes.");
+        const [original] = await db.select().from(appointmentWindows).where(eq(appointmentWindows.id, booking.windowId));
+        if (original.startsAt <= new Date()) throw new PortalError("This appointment has already started.");
+        if (input.windowId) {
+          const [target] = await db.select().from(appointmentWindows).where(and(
+            eq(appointmentWindows.id, input.windowId), eq(appointmentWindows.zip, original.zip),
+            eq(appointmentWindows.serviceId, original.serviceId), ne(appointmentWindows.id, original.id),
+            eq(appointmentWindows.active, true), gt(appointmentWindows.startsAt, new Date()),
+          ));
+          if (!target) throw new PortalError("Choose a different window for the same service.");
+        }
+        const [created] = await db.insert(changes).values({ bookingId: booking.id, windowId: input.windowId || null, reason: input.reason })
+          .onConflictDoNothing().returning();
+        if (!created) throw new PortalError("This booking already has a pending request.");
+        break;
+      }
+      case "decision": {
+        const [change] = await db.select().from(changes).where(and(eq(changes.id, input.id), eq(changes.status, "pending"))).for("update");
+        if (!change) throw new PortalError("This request has already been reviewed.");
+        const [booking] = await db.select().from(bookings).where(eq(bookings.id, change.bookingId)).for("update");
+        if (input.decision === "approved") {
+          const [original] = await db.select().from(appointmentWindows).where(eq(appointmentWindows.id, booking.windowId));
+          if (booking.status !== "confirmed" || original.startsAt <= new Date()) throw new PortalError("The existing appointment can no longer be changed.");
+          if (change.windowId) {
+            const [target] = await db.select().from(appointmentWindows).where(eq(appointmentWindows.id, change.windowId)).for("update");
+            if (!target?.active || target.startsAt <= new Date() || target.zip !== original.zip || target.serviceId !== original.serviceId) {
+              throw new PortalError("The requested window is no longer available.");
+            }
+            const [area] = await db.select().from(serviceAreas).where(and(eq(serviceAreas.zip, target.zip), eq(serviceAreas.active, true))).for("share");
+            const [service] = await db.select().from(catalog).where(and(eq(catalog.id, target.serviceId), eq(catalog.active, true))).for("share");
+            if (!area || !service) throw new PortalError("The service or area is no longer available.");
+            const [{ occupied }] = await db.select({ occupied: count() }).from(bookings)
+              .where(and(eq(bookings.windowId, target.id), ne(bookings.status, "cancelled")));
+            if (occupied >= target.capacity) throw new PortalError("The requested window is full.");
+            await db.update(bookings).set({ windowId: target.id, employeeId: null }).where(eq(bookings.id, booking.id));
+          } else {
+            await db.update(bookings).set({ status: "cancelled", employeeId: null }).where(eq(bookings.id, booking.id));
+          }
+        }
+        await db.update(changes).set({ status: input.decision }).where(eq(changes.id, input.id));
+        await queueNotification(tx, booking, "change/" + change.id, "Your " + (change.windowId ? "rescheduling" : "cancellation") + " request was " + input.decision + ".");
+        break;
+      }
+    }
+  });
+}

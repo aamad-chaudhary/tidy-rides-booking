@@ -1,20 +1,30 @@
 # Tidy Rides Booking
 
-Standalone service booking and operations platform. No marketing website.
+Tidy Rides runs guest bookings at `/book` and `/embed/book`. Staff and customers sign in at `/sign-in`. Accounts open into `/admin`, `/employee`, or `/customer` according to their role.
 
-## Scope
-- `/book`: public booking page matching the supplied design.
-- `/embed/book`: iframe-friendly booking page.
-- `/admin`: owner management, scheduling and employee assignment.
-- `/employee`: assigned jobs and progress updates.
-- `/customer`: customer booking management.
+## Run locally
 
-## Setup and current status
+1. Install Node.js 22 and run `npm ci`. Use a PostgreSQL database with permission to create tables and schemas.
+2. Copy `.env.example` to `.env.local`. Set the database URL and the public app origin, such as `http://localhost:3000`. Set the business currency, IANA time zone, approved HTTPS terms URL and payment modes. Tax is optional and defaults to zero basis points.
+3. Make `DATABASE_URL` available in the shell and run `npm run db:migrate`. Only the Next.js app reads `.env.local` automatically.
+4. Set the Resend API key and verified sender. Run `npm run admin:bootstrap -- owner@example.com` once with the real owner address, then run `npm run dev` and sign in from the email link.
+5. In the admin portal, add service options, frequencies and items, then activate ZIPs and publish appointment windows. Use amounts in minor units, for example 7500 for USD 75.00. Configure staff and shifts before assigning bookings. A catalog frequency can set a repeat reminder interval in months. Customers choose and pay for each repeat visit separately.
 
-Requires Node.js 22 and PostgreSQL. Run npm ci, then set the variables listed in .env.example for Next.js and export DATABASE_URL in the terminal before running npm run db:migrate. Run npm run dev and open /book.
+Existing bookings retain their accepted price. Review tax settings, legal copy, approved services and service area before accepting bookings.
 
-The reservation form stays closed until cash booking is enabled and the database contains active service, frequency and item entries. Configure only approved offerings. Publish appointment_windows rows tied to active service_areas and services. Set capacity and UTC start/end times for each window. Catalog prices are integers in the configured currency's minor units. Use one-time frequency entries until recurrence is implemented.
+## Embed
 
-Embed /embed/book on an approved HTTPS origin using an iframe with a descriptive title. Set BOOKING_EMBED_ORIGINS to a comma-separated list of exact HTTPS origins before building. Guest bookings require no iframe cookies.
+Set `BOOKING_EMBED_ORIGINS` to the comma-separated list of exact HTTPS origins before building. Use an iframe with a descriptive title and `src` set to the application's `/embed/book` URL. Guest bookings work without iframe cookies. Stripe checkout opens in a new tab. If you sandbox the iframe, permit scripts, same-origin requests and pop-ups that can escape the sandbox.
 
-This milestone implements guest cash reservations. Portals, staff scheduling, recurring bookings, card payments and notification delivery are planned in docs/roadmap.md.
+## Payments and notifications
+
+- Set Stripe test credentials and enable `BOOKING_ALLOW_CARD`. Register `/api/stripe/webhook` for `checkout.session.completed`, `checkout.session.expired` and `charge.refunded`. Only confirmed Stripe events turn card reservations into paid bookings. Review and issue eligible cancellation refunds from the admin portal. Record cash payments from the booking.
+- Resend verifies sign-ins and delivers booking notifications. Twilio sends SMS when enabled and when the customer supplied an international phone number and explicitly opted in. Configure the sender, registration and opt-out handling in Twilio.
+- Set `NOTIFICATION_WORKER_SECRET` to a random value of at least 32 characters. Schedule a POST to `/api/internal/notifications` with the corresponding bearer token, for example every minute. This sends queued notifications and reconciles expired card reservations. Inspect failed notifications and sustained stale reservations in PostgreSQL. If Twilio acceptance is uncertain, the job is marked for operator review instead of automatically resending.
+- Configure edge rate limits for public booking and sign-in traffic. The application also limits sign-in email requests per address and across the installation. Keep database and provider credentials in the hosting environment.
+
+## Verify
+
+Run `npm run typecheck` and `npm run test:platform`. Install Chromium with `npx playwright install chromium` if the machine has no supported installed browser. Use `BROWSER_EXECUTABLE` to provide a specific Chromium executable. The platform test applies migrations to an isolated PGlite database and runs the production build, Chromium and local Stripe, Resend and Twilio fixtures. Before launch, repeat payment, email and SMS flows with the business's test accounts and verify delivery, webhook routing and scheduling in the deployed environment.
+
+See [architecture](docs/architecture.md) and the [implementation roadmap](docs/roadmap.md).

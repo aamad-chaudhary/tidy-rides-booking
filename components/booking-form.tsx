@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent, type ReactNode } from "react";
 import type { catalog as catalogTable } from "@/lib/db/schema";
+import { taxFor } from "@/lib/booking/price";
 import { Button } from "./ui/button";
 
 type Catalog = (typeof catalogTable.$inferSelect)[];
@@ -14,9 +15,11 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   </fieldset>;
 }
 
-export function BookingForm({ catalog, config }: {
+export function BookingForm({ catalog, config, methods, smsAvailable }: {
   catalog: Catalog;
-  config: { currency: string; scale: number; timeZone: string; termsUrl: string };
+  methods: { cash: boolean; card: boolean };
+  smsAvailable: boolean;
+  config: { currency: string; scale: number; timeZone: string; termsUrl: string; taxBasisPoints: number };
 }) {
   const services = catalog.filter((row) => row.kind === "service");
   const frequencies = catalog.filter((row) => row.kind === "frequency");
@@ -32,6 +35,8 @@ export function BookingForm({ catalog, config }: {
   const [extras, setExtras] = useState<string[]>([]);
   const [requestId, setRequestId] = useState<string>();
   const [reference, setReference] = useState<string>();
+  const [paymentMethod, setPaymentMethod] = useState<"cash" | "card">(methods.cash ? "cash" : "card");
+  const [checkoutUrl, setCheckoutUrl] = useState<string>();
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const selectionKey = zip + "/" + serviceId;
@@ -44,7 +49,10 @@ export function BookingForm({ catalog, config }: {
       ? 1 : quantities[row.id] ?? 0;
     return quantity > 0 ? [{ ...row, quantity }] : [];
   });
-  const total = lines.reduce((sum, row) => sum + row.price * row.quantity, 0);
+  const subtotal = lines.reduce((sum, row) => sum + row.price * row.quantity, 0);
+  const tax = taxFor(subtotal, config.taxBasisPoints);
+  const total = subtotal + tax;
+  const frequency = frequencies.find((row) => row.id === frequencyId);
   const money = new Intl.NumberFormat("en", { style: "currency", currency: config.currency });
   const formatPrice = (value: number) => money.format(value / config.scale);
   const date = new Intl.DateTimeFormat("en", {
@@ -90,7 +98,7 @@ export function BookingForm({ catalog, config }: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          requestId: id, zip, serviceId, windowId, frequencyId, items, extras, expectedTotal: total,
+          requestId: id, paymentMethod, zip, serviceId, windowId, frequencyId, items, extras, expectedTotal: total,
           name: fields.get("name"), email: fields.get("email"), phone: fields.get("phone"),
           address: fields.get("address"), notes: fields.get("notes"), smsConsent: fields.has("sms"),
           termsAccepted: fields.has("terms"), termsUrl: config.termsUrl,
@@ -102,6 +110,7 @@ export function BookingForm({ catalog, config }: {
         throw new Error(result.error);
       }
       setReference(result.id);
+      setCheckoutUrl(result.checkoutUrl ?? undefined);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Unable to complete your booking.");
     } finally {
@@ -109,11 +118,19 @@ export function BookingForm({ catalog, config }: {
     }
   }
 
+  if (checkoutUrl) return <section className="rounded-xl border border-edge bg-white p-6">
+    <h2 className="text-xl font-semibold">Complete your payment</h2>
+    <p className="mt-2">Your appointment is confirmed after payment.</p>
+    <a className="mt-4 inline-block rounded-lg bg-ink px-5 py-3 font-semibold text-cream" href={checkoutUrl} target="_blank" rel="noopener noreferrer">
+      Continue to secure checkout (opens in a new tab)
+    </a>
+  </section>;
+
   if (reference) return <section className="rounded-xl border border-edge bg-white p-6" role="status">
     <h2 className="text-xl font-semibold">Your booking is confirmed</h2>
     <p className="mt-2">{selectedWindow && labelWindow(selectedWindow)}</p>
     <p>Booking reference <strong className="break-all">{reference}</strong></p>
-    <p>Amount due in cash <strong>{formatPrice(total)}</strong></p>
+    <p>{paymentMethod === "cash" ? "Amount due in cash" : "Total paid"} <strong>{formatPrice(total)}</strong></p>
   </section>;
 
   return <form onSubmit={submit} className="grid items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
@@ -134,6 +151,7 @@ export function BookingForm({ catalog, config }: {
         <select aria-label="Frequency" className={inputStyle} value={frequencyId} onChange={(event) => setFrequency(event.target.value)}>
           {frequencies.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
         </select>
+        {Boolean(frequency?.repeatMonths) && <p className="mt-2 text-sm text-muted">We’ll remind you to book again. Each appointment is booked and paid separately.</p>}
       </Section>
       <Section title="Select your items">
         <div className="grid gap-2 sm:grid-cols-2">{catalog.filter((row) => row.kind === "item").map((row) =>
@@ -178,8 +196,13 @@ export function BookingForm({ catalog, config }: {
         <textarea name="notes" aria-label="Special notes or instructions" rows={3} maxLength={2000} className={inputStyle} />
       </Section>
       <Section title="Payment information">
-        <p>Pay in cash at your appointment.</p>
-        <label className="mt-4 flex items-start gap-2"><input className="mt-1" type="checkbox" name="sms" /> I agree to receive SMS updates about this booking.</label>
+        <div className="grid gap-2">
+          {methods.cash && <label className="flex items-center gap-2"><input type="radio" name="payment" checked={paymentMethod === "cash"}
+            onChange={() => setPaymentMethod("cash")} /> Pay in cash at your appointment</label>}
+          {methods.card && <label className="flex items-center gap-2"><input type="radio" name="payment" checked={paymentMethod === "card"}
+            onChange={() => setPaymentMethod("card")} /> Pay by card using Stripe Checkout</label>}
+        </div>
+        {smsAvailable && <label className="mt-4 flex items-start gap-2"><input className="mt-1" type="checkbox" name="sms" /> Send booking updates by SMS. Include your phone country code above.</label>}
         <label className="mt-3 flex items-start gap-2"><input className="mt-1" type="checkbox" name="terms" required />
           <span>I accept the <a className="underline" href={config.termsUrl} target="_blank" rel="noreferrer">booking terms</a>.</span>
         </label>
@@ -190,6 +213,7 @@ export function BookingForm({ catalog, config }: {
       <ul className="mt-3 grid gap-2 text-sm">{lines.map((line) => <li key={line.id} className="flex justify-between gap-2">
         <span>{line.quantity > 1 && line.quantity + " × "}{line.name}</span><span>{formatPrice(line.price * line.quantity)}</span>
       </li>)}</ul>
+      {tax > 0 && <p className="mt-3 flex justify-between gap-2 text-sm"><span>Tax</span><span>{formatPrice(tax)}</span></p>}
       {selectedWindow && <p className="mt-3 text-sm">{labelWindow(selectedWindow)}</p>}
       <p className="mt-4 flex justify-between border-t border-edge pt-3 font-serif text-2xl font-semibold text-forest" aria-live="polite">
         <span>Total</span><span>{formatPrice(total)}</span>

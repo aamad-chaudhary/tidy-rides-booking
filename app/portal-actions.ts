@@ -1,0 +1,19 @@
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { currentUser } from "@/lib/auth/session";
+import { applyOperation, PortalError } from "@/lib/portal/operations";
+
+export async function submitOperation(_: { message: string; ok?: boolean }, form: FormData) {
+  const user = await currentUser();
+  if (!user) return { message: "Sign in to continue." };
+  const clean = Object.fromEntries([...form.entries()].filter(([key]) => !key.startsWith("$ACTION_")));
+  const input = { ...clean, active: form.has("active") };
+  try {
+    await applyOperation(user, input);
+    revalidatePath("/" + user.role);
+    return { message: "Saved.", ok: true };
+  } catch (error) {
+    return { message: error instanceof PortalError ? error.message : "Unable to save your changes. Try again." };
+  }
+}

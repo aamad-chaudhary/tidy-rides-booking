@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createServer } from "node:http";
+import { PGlite } from "@electric-sql/pglite";
+import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { chromium } from "playwright";
+import pg from "pg";
+
+const allowedParent = "https://booking-parent.example.test";
+const build = spawnSync(process.execPath, ["node_modules/next/dist/bin/next", "build"], {
+  env: { ...process.env, NEXT_TELEMETRY_DISABLED: "1", BOOKING_EMBED_ORIGINS: allowedParent },
+  stdio: "inherit",
+});
+assert.equal(build.status, 0, "Production build failed");
+
+const email = "customer@example.test";
+const adminEmail = "admin@example.test";
+const employeeEmail = "employee@example.test";
+const unrelatedEmail = "other@example.test";
+const termsUrl = "https://example.test/terms";
+const secret = "whsec_local_fixture";
+const workerSecret = "local-fixture-worker-key-not-used-in-production";
+const messages = [];
+const sessions = new Map();
+let smsAttempts = 0;
+
+const providers = createServer(async (request, response) => {
+  const buffers = [];
+  for await (const chunk of request) buffers.push(chunk);
+  const payload = Buffer.concat(buffers).toString();
+  const form = new URLSearchParams(payload);
+  let result;
+  if (request.url === "/emails") {
+    assert.equal(request.headers.authorization, "Bearer local_resend_key");
+    messages.push(JSON.parse(payload));
+    result = { id: randomUUID() };
+  } else if (request.url?.endsWith("/Messages.json")) {
+    smsAttempts++;
+    if (smsAttempts === 1) response.statusCode = 429;
+    else messages.push({ smsTo: form.get("To"), text: form.get("Body") });
+    result = { sid: randomUUID() };
+  } else if (request.url === "/v1/checkout/sessions" && request.method === "POST") {
+    const bookingId = form.get("client_reference_id");
+    const existing = [...sessions.values()].find((item) => item.client_reference_id === bookingId);
+    result = existing ?? {
+      id: "cs_test_" + randomUUID().replaceAll("-", ""), object: "checkout.session", status: "open", payment_status: "unpaid",
+      client_reference_id: bookingId, metadata: { bookingId: form.get("metadata[bookingId]") },
+      amount_total: Number(form.get("line_items[0][price_data][unit_amount]")),
+      currency: form.get("line_items[0][price_data][currency]"),
+      url: "https://checkout.stripe.com/c/pay/test_fixture",
+    };
+    sessions.set(result.id, result);
+  } else if (request.url?.startsWith("/v1/checkout/sessions/")) {
+    result = sessions.get(request.url.split("/").pop());
+  } else if (request.url === "/v1/refunds") {
+    result = { id: "re_fixture", object: "refund", status: "succeeded", amount: Number(form.get("amount")) };
+  }
+  response.setHeader("Content-Type", "application/json");
+  if (!result) response.statusCode = 404;
+  response.end(JSON.stringify(result ?? { error: { message: "Unknown fixture request" } }));
+});
+
+const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
+const fixturePort = await listen(providers);
+const reservePort = createServer();
+const appPort = await listen(reservePort);
+await new Promise((resolve) => reservePort.close(resolve));
+const base = "http://127.0.0.1:" + appPort;
+const database = new PGlite();
+const socket = new PGLiteSocketServer({ db: database, host: "127.0.0.1", port: 0, maxConnections: 32 });
+let app, browser, pool;
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const settle = (session, status) => ({
+  ...session, status, payment_status: status === "complete" ? "paid" : "unpaid",
+  payment_intent: status === "complete" ? "pi_" + session.id : null,
+});
+
+async function webhook(type, object, valid = true) {
+  const body = JSON.stringify({ id: "evt_" + randomUUID(), object: "event", type, data: { object } });
+  const time = Math.floor(Date.now() / 1000);
+  const signature = createHmac("sha256", valid ? secret : "wrong").update(time + "." + body).digest("hex");
+  return fetch(base + "/api/stripe/webhook", { method: "POST", body, headers: { "stripe-signature": "t=" + time + ",v1=" + signature } });
+}
+
+async function signIn(address) {
+  const context = await browser.newContext();
+  context.setDefaultTimeout(8000);
+  const page = await context.newPage();
+  await page.goto(base + "/sign-in");
+  await page.getByLabel("Email address").fill(address);
+  await page.getByRole("button", { name: "Email me a sign-in link" }).click();
+  await page.getByText("Check your email", { exact: false }).waitFor();
+  const message = messages.find((entry) => entry.to?.includes(address) && entry.subject === "Sign in to Tidy Rides");
+  assert.ok(message);
+  const link = message.text.match(/http[^\s]+/)[0];
+  await page.goto(link);
+  await page.getByRole("button", { name: "Confirm sign-in" }).click();
+  await page.waitForURL(/\/(admin|employee|customer)$/);
+  return { context, page, link };
+}
+
+async function operate(context, data, expected = 200) {
+  const response = await context.request.post(base + "/api/portal", { data, headers: { origin: base } });
+  assert.equal(response.status(), expected, await response.text());
+}
+
+async function list(context) {
+  return (await context.request.get(base + "/api/portal")).json();
+}
+
+const book = (data) => fetch(base + "/api/bookings", {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+});
+const details = async (response, status) => {
+  assert.equal(response.status, status, await response.clone().text());
+  return response.json();
+};
+
+try {
+  await socket.start();
+  const connectionString = "postgres://postgres:postgres@" + socket.getServerConn();
+  pool = new pg.Pool({ connectionString });
+  await migrate(drizzle(pool), { migrationsFolder: "./drizzle" });
+
+  const [service, frequency, item, employee, admin] = Array.from({ length: 5 }, () => randomUUID());
+  await database.query("insert into users (id,email,role) values ($1,$2,'employee'),($3,$4,'admin')", [employee, employeeEmail, admin, adminEmail]);
+  await database.query("insert into catalog (id,kind,name,price,max_quantity,repeat_months) values ($1,'service','Pickup',500,1,0),($2,'frequency','Every 3 months',0,1,3),($3,'item','Stroller',7000,2,0)", [service, frequency, item]);
+  await database.query("insert into service_areas (zip) values ('92626')");
+  const day = (days) => new Date(Date.now() + days * 86400000).toISOString();
+  const windows = Array.from({ length: 4 }, () => randomUUID());
+  for (const [index, id] of windows.entries()) {
+    await database.query("insert into appointment_windows (id,zip,service_id,starts_at,ends_at,capacity) values ($1,'92626',$2,$3,$4,1)",
+      [id, service, day(index + 2), new Date(Date.parse(day(index + 2)) + 3600000).toISOString()]);
+  }
+  const env = {
+    ...process.env, NEXT_TELEMETRY_DISABLED: "1", APP_ORIGIN: base, DATABASE_URL: connectionString,
+    BOOKING_CURRENCY: "USD", BOOKING_TIME_ZONE: "America/Los_Angeles", BOOKING_TERMS_URL: termsUrl, BOOKING_TAX_BASIS_POINTS: "100",
+    BOOKING_ALLOW_CASH: "true", BOOKING_ALLOW_CARD: "true", STRIPE_SECRET_KEY: "sk_test_fixture",
+    STRIPE_WEBHOOK_SECRET: secret, RESEND_API_KEY: "local_resend_key", EMAIL_FROM: "Tidy Rides <sender@example.test>",
+    TWILIO_ACCOUNT_SID: "ACfixture", TWILIO_API_KEY: "SKfixture", TWILIO_API_SECRET: "fixture",
+    TWILIO_MESSAGING_SERVICE_SID: "MGfixture", NOTIFICATION_WORKER_SECRET: workerSecret,
+    TIDY_TEST_PROVIDER_ORIGIN: "http://127.0.0.1:" + fixturePort,
+  };
+  app = spawn(process.execPath, ["--import", new URL("./fixtures/providers.mjs", import.meta.url).href,
+    "node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", String(appPort)], {
+    env, stdio: "inherit",
+  });
+  let ready;
+  for (let i = 0; i < 60 && !ready; i++) {
+    try { ready = (await fetch(base + "/book")).ok; } catch { await wait(200); }
+  }
+  assert.ok(ready, "Next.js did not start");
+  assert.equal((await fetch(base + "/api/portal")).status, 401);
+  assert.equal((await fetch(base + "/admin", { redirect: "manual" })).headers.get("location"), "/sign-in");
+  const embed = await fetch(base + "/embed/book");
+  assert.equal(embed.headers.get("content-security-policy"), "frame-ancestors " + allowedParent);
+  assert.equal((await fetch(base + "/book")).headers.get("content-security-policy"), "frame-ancestors 'none'");
+  assert.match(await embed.text(), /Select your items/);
+
+  const executablePath = process.env.BROWSER_EXECUTABLE ||
+    ["C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"].find(existsSync);
+  browser = await chromium.launch(executablePath ? { executablePath } : {});
+  const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true });
+  await mobile.goto(base + "/book");
+  assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await mobile.getByLabel("ZIP code").fill("92626");
+  await mobile.getByLabel("Stroller quantity").fill("1");
+  await mobile.getByRole("button", { name: "Check availability" }).click();
+  await mobile.getByText("Choose an available appointment below.").waitFor();
+  await mobile.getByLabel("Appointment window").selectOption(windows[0]);
+  await mobile.getByLabel("Full name").fill("Fixture Customer");
+  await mobile.getByLabel("Email", { exact: true }).fill(email);
+  await mobile.getByLabel("Phone", { exact: true }).fill("+15550000000");
+  await mobile.getByLabel("Service address").fill("100 Fixture Street");
+  await mobile.getByLabel("Send booking updates by SMS.", { exact: false }).check();
+  await mobile.getByLabel("I accept the", { exact: false }).check();
+  await mobile.getByRole("button", { name: "Book appointment" }).click();
+  await mobile.getByRole("heading", { name: "Your booking is confirmed" }).waitFor();
+  const { rows: [cash] } = await database.query("select id, total, tax from bookings where email = $1", [email]);
+  assert.equal(cash.total, 7575);
+  assert.equal(cash.tax, 75);
+  await mobile.close();
+  console.log("Passed mobile booking, pricing, and embed smoke checks");
+
+  const customer = await signIn(email);
+  const operator = await signIn(adminEmail);
+  const staff = await signIn(employeeEmail);
+  const outsider = await signIn(unrelatedEmail);
+  assert.match(await customer.page.title(), /Tidy Rides/);
+  assert.ok((await list(customer.context)).some((entry) => entry.id === cash.id));
+  assert.equal((await list(outsider.context)).length, 0);
+  assert.equal((await list(staff.context)).length, 0);
+  await customer.page.goto(base + "/admin");
+  await customer.page.waitForURL(base + "/customer");
+  await customer.page.goto(customer.link);
+  await customer.page.getByRole("button", { name: "Confirm sign-in" }).click();
+  await customer.page.getByText("This link is expired or already used.", { exact: false }).waitFor();
+  await operate(staff.context, { action: "progress", bookingId: cash.id, status: "in_progress" }, 409);
+  await operate(customer.context, { action: "employee", email: "blocked@example.test" }, 403);
+  await operate(outsider.context, { action: "change", bookingId: cash.id, windowId: "", reason: "Not mine" }, 409);
+  await operate(operator.context, { action: "assign", bookingId: cash.id, employeeId: employee }, 409);
+  await operate(operator.context, { action: "shift", employeeId: employee, startsAt: day(1), endsAt: day(7) });
+  await operate(operator.context, { action: "shift", employeeId: employee, startsAt: day(2), endsAt: day(8) }, 409);
+  await operate(operator.context, { action: "assign", bookingId: cash.id, employeeId: employee });
+  assert.equal((await list(staff.context))[0].id, cash.id);
+  await operate(customer.context, { action: "change", bookingId: cash.id, windowId: windows[1], reason: "New time" });
+  const { rows: [change] } = await database.query("select id from booking_changes where booking_id = $1", [cash.id]);
+  await operate(operator.context, { action: "decision", id: change.id, decision: "approved" });
+  assert.equal((await list(staff.context)).length, 0);
+  await operate(operator.context, { action: "assign", bookingId: cash.id, employeeId: employee });
+  await operate(staff.context, { action: "progress", bookingId: cash.id, status: "in_progress" });
+  await operate(staff.context, { action: "progress", bookingId: cash.id, status: "completed" });
+  await operate(operator.context, { action: "cash-received", bookingId: cash.id });
+  assert.equal((await list(customer.context))[0].paymentStatus, "paid");
+  const { rows: [reminder] } = await database.query("select available_at from notifications where booking_id = $1 and event = 'repeat_reminder' limit 1", [cash.id]);
+  assert.ok(new Date(reminder.available_at) > new Date(day(60)));
+  console.log("Passed role isolation, one-time sign-in, rescheduling, and job lifecycle checks");
+
+  const card = {
+    requestId: randomUUID(), zip: "92626", serviceId: service, frequencyId: frequency, windowId: windows[2],
+    items: [{ id: item, quantity: 1 }], extras: [], expectedTotal: 7575, name: "Card Fixture",
+    email, phone: "+15550000000", address: "100 Fixture Street", notes: "", smsConsent: false,
+    termsAccepted: true, termsUrl, paymentMethod: "card",
+  };
+  await details(await book({ ...card, expectedTotal: 7400 }), 409);
+  const parallel = await Promise.all([book(card), book({ ...card, requestId: randomUUID() })]);
+  assert.deepEqual(parallel.map((response) => response.status).sort(), [201, 409]);
+  const held = await parallel.find((response) => response.status === 201).json();
+  assert.match(held.checkoutUrl, /^https:\/\/checkout\.stripe\.com/);
+  const initial = [...sessions.values()].find((session) => session.client_reference_id === held.id);
+  assert.ok(initial);
+  const completed = settle(initial, "complete");
+  assert.equal((await webhook("checkout.session.completed", completed, false)).status, 400);
+  assert.equal((await webhook("checkout.session.completed", completed)).status, 200);
+  assert.equal((await webhook("checkout.session.completed", completed)).status, 200);
+  assert.equal((await (await book({ ...card, requestId: (await database.query("select request_id from bookings where id = $1", [held.id])).rows[0].request_id })).json()).id, held.id);
+  const paid = (await list(customer.context)).find((entry) => entry.id === held.id);
+  assert.equal(paid.paymentStatus, "paid");
+  await operate(customer.context, { action: "change", bookingId: held.id, windowId: "", reason: "Plans changed" });
+  const { rows: [cancel] } = await database.query("select id from booking_changes where booking_id = $1", [held.id]);
+  await operate(operator.context, { action: "decision", id: cancel.id, decision: "approved" });
+  await operate(operator.context, { action: "refund", bookingId: held.id });
+  assert.equal((await webhook("charge.refunded", {
+    id: "ch_fixture", object: "charge", payment_intent: completed.payment_intent, amount: 7575, amount_refunded: 7575,
+  })).status, 200);
+  assert.equal((await list(customer.context)).find((entry) => entry.id === held.id).paymentStatus, "refunded");
+  const abandoned = await details(await book({ ...card, requestId: randomUUID(), windowId: windows[3] }), 201);
+  const abandonedSession = [...sessions.values()].find((session) => session.client_reference_id === abandoned.id);
+  assert.equal((await webhook("checkout.session.expired", settle(abandonedSession, "expired"))).status, 200);
+  assert.equal((await list(customer.context)).find((entry) => entry.id === abandoned.id).paymentStatus, "expired");
+  console.log("Passed card checkout, capacity race, signed webhooks, expiration, and refund checks");
+
+  const worker = (authorized) => fetch(base + "/api/internal/notifications", {
+    method: "POST", headers: { Authorization: "Bearer " + (authorized ? workerSecret : "wrong") },
+  });
+  assert.equal((await worker(false)).status, 401);
+  for (let i = 0; i < 3; i++) assert.equal((await worker(true)).status, 200);
+  const { rows: [retried] } = await database.query(
+    "select id from notifications where channel = 'sms' and attempts = 1 and delivered_at is null and event <> 'repeat_reminder' limit 1",
+  );
+  assert.ok(retried);
+  await database.query("update notifications set available_at = now() where id = $1", [retried.id]);
+  assert.equal((await worker(true)).status, 200);
+  const { rows: [delivered] } = await database.query("select delivered_at, attempts from notifications where id = $1", [retried.id]);
+  assert.ok(delivered.delivered_at);
+  assert.equal(delivered.attempts, 2);
+  assert.ok(messages.some((message) => message.smsTo === "+15550000000"));
+  assert.ok(messages.some((message) => message.subject === "Tidy Rides booking update"));
+  await customer.page.goto(base + "/customer");
+  await customer.page.getByRole("button", { name: "Sign out" }).click();
+  await customer.page.waitForURL(base + "/sign-in");
+  assert.equal((await customer.context.request.get(base + "/api/portal")).status(), 401);
+  console.log("Passed notification delivery, transient SMS retry, and sign-out checks");
+} finally {
+  await browser?.close();
+  if (app) {
+    app.kill();
+    if (app.exitCode === null && app.signalCode === null) await new Promise((resolve) => app.once("exit", resolve));
+  }
+  await pool?.end();
+  await socket.stop();
+  await database.close();
+  providers.close();
+}

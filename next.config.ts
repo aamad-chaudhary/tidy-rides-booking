@@ -13,7 +13,11 @@ const config: NextConfig = {
   async headers() {
     const framePolicy = (source: string, ancestors: string) => ({
       source,
-      headers: [{ key: "Content-Security-Policy", value: "frame-ancestors " + ancestors }],
+      headers: [
+        { key: "Content-Security-Policy", value: "frame-ancestors " + ancestors },
+        { key: "Referrer-Policy", value: "no-referrer" },
+        { key: "X-Content-Type-Options", value: "nosniff" },
+      ],
     });
     return [
       framePolicy("/:path*", "'none'"),
