@@ -138,6 +138,7 @@ try {
   }
   const env = {
     ...process.env, NEXT_TELEMETRY_DISABLED: "1", APP_ORIGIN: base, DATABASE_URL: connectionString,
+    ADMIN_PASSWORD_EMAIL: "", ADMIN_PASSWORD_HASH: "",
     BOOKING_CURRENCY: "USD", BOOKING_TIME_ZONE: "America/Los_Angeles", BOOKING_TERMS_URL: termsUrl, BOOKING_TAX_BASIS_POINTS: "100",
     BOOKING_ALLOW_CASH: "true", BOOKING_ALLOW_CARD: "true", STRIPE_SECRET_KEY: "sk_test_fixture",
     STRIPE_WEBHOOK_SECRET: secret, RESEND_API_KEY: "local_resend_key", EMAIL_FROM: "Tidy Rides <sender@example.test>",

@@ -1,0 +1,8 @@
+# Deploy Tidy Rides from Git
+
+1. Push the latest commit to GitHub. In Netlify, choose **Add new project** and **Import an existing project**. Select GitHub, choose `aamad-chaudhary/tidy-rides-booking` and select `main`. The repository sets the build command and output in `netlify.toml`.
+2. Create a hosted PostgreSQL database. From a trusted local terminal, set `DATABASE_URL` to its connection string and run `npm ci`, `npm run db:migrate`, and `npm run admin:bootstrap -- your-admin-email`. Use the real admin email and an empty production database.
+3. In Netlify, set `DATABASE_URL` for Functions and set `APP_ORIGIN` to the final HTTPS site origin with no trailing slash. Set `BOOKING_CURRENCY`, `BOOKING_TIME_ZONE`, and `BOOKING_TERMS_URL`. To start with cash bookings, set `BOOKING_ALLOW_CASH=true`. Set `BOOKING_EMBED_ORIGINS` at build time only if the iframe will be used.
+4. Configure Resend with a verified sender domain for email links and notifications. For optional admin password sign-in, set `ADMIN_PASSWORD_EMAIL` and a freshly generated `ADMIN_PASSWORD_HASH` using the format in the README. Keep provider keys and the password hash in Netlify's environment settings.
+5. Set a random `NOTIFICATION_WORKER_SECRET` of at least 32 characters for Functions. The included scheduled function calls the booking worker every 15 minutes on the production deploy. Adjust the interval in `netlify.toml` if you need faster delivery and your hosting allowance supports it.
+6. Redeploy after setting environment variables. Sign in, configure your real catalog, service ZIPs and booking windows, then check `/book`, the portal and notification delivery before taking customer bookings.
