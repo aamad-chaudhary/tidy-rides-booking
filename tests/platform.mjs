@@ -218,6 +218,7 @@ try {
   await operate(operator.context, { action: "shift", employeeId: employee, startsAt: day(2), endsAt: day(8) }, 409);
   await operate(operator.context, { action: "assign", bookingId: cash.id, employeeId: employee });
   assert.equal((await list(staff.context))[0].id, cash.id);
+  await operate(operator.context, { action: "employee-state", employeeId: employee, active: false }, 409);
   await operate(customer.context, { action: "change", bookingId: cash.id, windowId: windows[1], reason: "New time" });
   const { rows: [change] } = await database.query("select id from booking_changes where booking_id = $1", [cash.id]);
   await operate(operator.context, { action: "decision", id: change.id, decision: "approved" });
@@ -301,6 +302,30 @@ try {
   const { rows: [savedZip] } = await database.query("select service_zip from bookings where id=$1", [nationwideBooking.id]);
   assert.equal(savedZip.service_zip, "10001");
   console.log("Passed nationwide coverage, shared capacity, and saved customer ZIP checks.");
+  const password = "contractor-test-password";
+  const passwordAction = { action: "employee-password", employeeId: employee, password };
+  await operate(outsider.context, passwordAction, 403);
+  await operate(operator.context, passwordAction);
+  assert.equal((await staff.context.request.get(base + "/api/portal")).status(), 401);
+
+  const contractor = await browser.newContext();
+  const employeeLogin = await contractor.newPage();
+  const tryPassword = async () => {
+    await employeeLogin.goto(base + "/employee/login", { waitUntil: "networkidle" });
+    await employeeLogin.getByLabel("Employee email").fill(employeeEmail);
+    await employeeLogin.getByLabel("Password").fill(password);
+    await employeeLogin.getByRole("button", { name: "Sign in", exact: true }).click();
+  };
+  await tryPassword();
+  await employeeLogin.getByRole("heading", { name: "Employee portal" }).waitFor();
+  await operate(operator.context, { action: "employee-state", employeeId: employee, active: false });
+  assert.equal((await contractor.request.get(base + "/api/portal")).status(), 401);
+  await tryPassword();
+  await employeeLogin.getByRole("alert").waitFor();
+  await operate(operator.context, { action: "employee-state", employeeId: employee, active: true });
+  await tryPassword();
+  await employeeLogin.getByRole("heading", { name: "Employee portal" }).waitFor();
+  console.log("Passed contractor password setup, session revocation, deactivation, and reactivation.");
 } finally {
   await browser?.close();
   if (app) {

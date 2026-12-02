@@ -9,7 +9,7 @@ export function staffCapacityEnabled() {
 export function availableStaff(start: SQLWrapper, end: SQLWrapper, excludedBooking?: string) {
   return sql`
     select employee.id from ${users} employee
-    where employee.role = 'employee'
+    where employee.role = 'employee' and employee.active
       and exists (select 1 from ${shifts} shift
         where shift.employee_id = employee.id
         and shift.starts_at <= ${start} and shift.ends_at >= ${end})

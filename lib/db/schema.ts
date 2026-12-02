@@ -13,6 +13,7 @@ export const users = pgTable("users", {
   email: text().notNull().unique(),
   role: role().notNull().default("customer"),
   passwordHash: text("password_hash"),
+  active: boolean().notNull().default(true),
   emailVerifiedAt: timestamp("email_verified_at", { withTimezone: true }),
 });
 

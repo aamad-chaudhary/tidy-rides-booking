@@ -36,6 +36,13 @@
       "when": 1796255056041,
       "tag": "0004_loose_kitty_pryde",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796255661811,
+      "tag": "0005_vengeful_leader",
+      "breakpoints": true
     }
   ]
 }

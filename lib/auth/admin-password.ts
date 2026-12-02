@@ -8,6 +8,12 @@ import { startPasswordSession } from "./session";
 
 const derive = promisify(scrypt);
 
+export async function hashPassword(password: string) {
+  const salt = randomBytes(16).toString("hex");
+  const digest = await derive(password, salt, 64) as Buffer;
+  return salt + ":" + digest.toString("hex");
+}
+
 function credentials() {
   const email = process.env.ADMIN_PASSWORD_EMAIL?.trim().toLowerCase();
   return email ? parseHash(email, process.env.ADMIN_PASSWORD_HASH) : null;
@@ -32,13 +38,13 @@ export async function signInAdmin(email: string, password: string) {
 
 export async function signInEmployee(email: string, password: string) {
   const [employee] = await getDb().select({ id: users.id, hash: users.passwordHash }).from(users)
-    .where(and(eq(users.email, email), eq(users.role, "employee")));
+    .where(and(eq(users.email, email), eq(users.role, "employee"), eq(users.active, true)));
   if (!employee) return false;
   const config = parseHash(email, employee.hash);
-  return config ? authenticate(employee.id, config, password) : false;
+  return config && employee.hash ? authenticate(employee.id, config, password, employee.hash) : false;
 }
 
-async function authenticate(userId: string, config: NonNullable<ReturnType<typeof parseHash>>, password: string) {
+async function authenticate(userId: string, config: NonNullable<ReturnType<typeof parseHash>>, password: string, employeeHash?: string) {
   const key = "staff-password:" + config.email;
   const db = getDb();
   const now = new Date();
@@ -57,7 +63,7 @@ async function authenticate(userId: string, config: NonNullable<ReturnType<typeo
   if (!permitted) return false;
   const candidate = await derive(password, config.salt, 64) as Buffer;
   if (!timingSafeEqual(candidate, config.digest)) return false;
-  await startPasswordSession(userId);
+  if (!await startPasswordSession(userId, employeeHash)) return false;
   await db.delete(loginLinks).where(eq(loginLinks.email, key));
   return true;
 }

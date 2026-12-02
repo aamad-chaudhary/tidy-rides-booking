@@ -63,7 +63,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
   const staffed = staffCapacityEnabled();
   const listedAreas = areas.filter((area) => area.zip !== nationwideWindowZip);
   const activeAreas = listedAreas.filter((area) => area.active);
-  const employeeOptions = staff.map((employee) => <option key={employee.id} value={employee.id}>{employee.email}</option>);
+  const employeeOptions = staff.filter((employee) => employee.active).map((employee) => <option key={employee.id} value={employee.id}>{employee.email}</option>);
 
   return <Portal title="Admin portal" email={user.email} links={nav}>
     <Panel id="jobs" title="Bookings">
@@ -122,11 +122,26 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
           <OperationForm operation="employee" label="Add employee">
             <Input name="email" label="Employee email" type="email" required />
           </OperationForm>
-          <ul className="mt-4 grid gap-1 text-sm">{staff.map((employee) => <li key={employee.id}>{employee.email}</li>)}</ul>
+          <div className="mt-4 grid gap-2">
+            {staff.map((employee) => <details key={employee.id} className="rounded-lg border border-edge p-3">
+              <summary className="cursor-pointer break-all text-sm font-medium">
+                {employee.email} · {employee.active ? "Active" : "Inactive"}
+              </summary>
+              <OperationForm operation="employee-password" label={employee.passwordHash ? "Reset password" : "Set password"} className="mt-3">
+                <input type="hidden" name="employeeId" value={employee.id} />
+                <Input name="password" label="New password (at least 14 characters)" type="password"
+                  autoComplete="new-password" required minLength={14} maxLength={256} />
+              </OperationForm>
+              <OperationForm operation="employee-state" label={employee.active ? "Deactivate contractor" : "Reactivate contractor"} className="mt-4">
+                <input type="hidden" name="employeeId" value={employee.id} />
+                {!employee.active && <input type="hidden" name="active" value="true" />}
+              </OperationForm>
+            </details>)}
+          </div>
         </div>
         <div>
           <h3 className="mb-3 font-semibold">Schedule a shift</h3>
-          {staff.length ? <OperationForm operation="shift" label="Add shift">
+          {employeeOptions.length ? <OperationForm operation="shift" label="Add shift">
             <Select name="employeeId" label="Employee" required>{employeeOptions}</Select><DateFields />
           </OperationForm> : <p className="text-muted">Add an employee before scheduling shifts.</p>}
         </div>

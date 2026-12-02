@@ -53,6 +53,7 @@ export async function finishLogin(value: string) {
     if (!link) return null;
     const [verified] = await tx.insert(users).values({ email: link.email, emailVerifiedAt: now })
       .onConflictDoUpdate({ target: users.email, set: { emailVerifiedAt: now } }).returning();
+    if (!verified.active) return null;
     if (verified.role === "customer") {
       await tx.update(bookings).set({ customerId: verified.id }).where(and(
         eq(bookings.email, verified.email), isNull(bookings.customerId),
@@ -74,19 +75,28 @@ async function setSessionCookie(secret: string) {
   });
 }
 
-export async function startPasswordSession(userId: string) {
+export async function startPasswordSession(userId: string, employeeHash?: string) {
   const secret = token();
-  await getDb().insert(sessions).values({
-    digest: hash(secret), userId, expiresAt: new Date(Date.now() + lifetime * 1000),
+  const created = await getDb().transaction(async (tx) => {
+    const [user] = await tx.select({ id: users.id }).from(users).where(and(
+      eq(users.id, userId), eq(users.active, true),
+      employeeHash ? and(eq(users.role, "employee"), eq(users.passwordHash, employeeHash)) : eq(users.role, "admin"),
+    )).for("share");
+    if (!user) return false;
+    await tx.insert(sessions).values({
+      digest: hash(secret), userId, expiresAt: new Date(Date.now() + lifetime * 1000),
+    });
+    return true;
   });
-  await setSessionCookie(secret);
+  if (created) await setSessionCookie(secret);
+  return created;
 }
 
 export async function currentUser() {
   const secret = (await cookies()).get(cookieName)?.value;
   if (!secret || !/^[\w-]{43}$/.test(secret)) return null;
   const [session] = await getDb().select({ user: users }).from(sessions).innerJoin(users, eq(users.id, sessions.userId))
-    .where(and(eq(sessions.digest, hash(secret)), gt(sessions.expiresAt, new Date())));
+    .where(and(eq(sessions.digest, hash(secret)), gt(sessions.expiresAt, new Date()), eq(users.active, true)));
   return session?.user ?? null;
 }
 

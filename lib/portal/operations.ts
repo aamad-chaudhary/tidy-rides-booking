@@ -1,5 +1,7 @@
 import { and, asc, count, desc, eq, gt, gte, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import { hashPassword } from "@/lib/auth/admin-password";
+import { loginLinks, sessions } from "@/lib/auth/schema";
 import { getDb } from "@/lib/db";
 import { appointmentWindows, bookings, catalog, serviceAreas, users } from "@/lib/db/schema";
 import { changes, shifts } from "@/lib/db/operations";
@@ -29,6 +31,8 @@ const schemas = z.discriminatedUnion("action", [
   z.object({ action: z.literal("window"), zip: zip.or(z.literal(nationwideWindowZip)), serviceId: uuid, capacity: quantity, ...range }),
   z.object({ action: z.literal("window-settings"), id: uuid, capacity: quantity, active: z.boolean() }),
   z.object({ action: z.literal("employee"), email: z.string().trim().toLowerCase().pipe(z.email().max(254)) }),
+  z.object({ action: z.literal("employee-password"), employeeId: uuid, password: z.string().min(14).max(256) }),
+  z.object({ action: z.literal("employee-state"), employeeId: uuid, active: z.boolean() }),
   z.object({ action: z.literal("shift"), employeeId: uuid, ...range }),
   z.object({ action: z.literal("remove-shift"), id: uuid }),
   z.object({ action: z.literal("assign"), bookingId: uuid, employeeId: uuid.or(z.literal("")) }),
@@ -44,7 +48,7 @@ export class PortalError extends Error {
 }
 
 type User = typeof users.$inferSelect;
-const adminActions = new Set(["catalog", "area", "window", "window-settings", "employee", "shift", "remove-shift", "assign", "cash-received", "cancel", "refund", "decision"]);
+const adminActions = new Set(["catalog", "area", "window", "window-settings", "employee", "employee-password", "employee-state", "shift", "remove-shift", "assign", "cash-received", "cancel", "refund", "decision"]);
 
 function ownedBy(user: User) {
   return or(eq(bookings.customerId, user.id), user.emailVerifiedAt
@@ -70,9 +74,10 @@ export async function applyOperation(user: User, raw: unknown) {
     throw new PortalError("Choose a future start time and a later end time.", 400);
   }
 
+  const passwordHash = input.action === "employee-password" ? await hashPassword(input.password) : null;
   return getDb().transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('tidy-operations', 0))`);
-    const [actor] = await tx.select({ role: users.role }).from(users).where(eq(users.id, user.id)).for("share");
+    const [actor] = await tx.select({ role: users.role }).from(users).where(and(eq(users.id, user.id), eq(users.active, true))).for("share");
     if (!actor || actor.role !== user.role) throw new PortalError("Sign in again to continue.", 403);
     const db = tx;
     switch (input.action) {
@@ -125,8 +130,33 @@ export async function applyOperation(user: User, raw: unknown) {
         }
         break;
       }
+      case "employee-password": {
+        const [employee] = await db.update(users).set({ passwordHash }).where(and(
+          eq(users.id, input.employeeId), eq(users.role, "employee"),
+        )).returning({ id: users.id, email: users.email });
+        if (!employee) throw new PortalError("Contractor was not found.", 404);
+        await db.delete(sessions).where(eq(sessions.userId, employee.id));
+        await db.delete(loginLinks).where(eq(loginLinks.email, "staff-password:" + employee.email));
+        break;
+      }
+      case "employee-state": {
+        if (!input.active) {
+          const [job] = await db.select({ id: bookings.id }).from(bookings)
+            .innerJoin(appointmentWindows, eq(appointmentWindows.id, bookings.windowId)).where(and(
+              eq(bookings.employeeId, input.employeeId), gt(appointmentWindows.endsAt, new Date()),
+              ne(bookings.status, "completed"), ne(bookings.status, "cancelled"),
+            )).limit(1);
+          if (job) throw new PortalError("Reassign upcoming jobs before deactivating this contractor.");
+        }
+        const [employee] = await db.update(users).set({ active: input.active }).where(and(
+          eq(users.id, input.employeeId), eq(users.role, "employee"),
+        )).returning({ id: users.id });
+        if (!employee) throw new PortalError("Contractor was not found.", 404);
+        if (!input.active) await db.delete(sessions).where(eq(sessions.userId, employee.id));
+        break;
+      }
       case "shift": {
-        const [employee] = await db.select().from(users).where(and(eq(users.id, input.employeeId), eq(users.role, "employee")));
+        const [employee] = await db.select().from(users).where(and(eq(users.id, input.employeeId), eq(users.role, "employee"), eq(users.active, true)));
         if (!employee) throw new PortalError("Choose an employee.");
         const [overlap] = await db.select({ id: shifts.id }).from(shifts).where(and(
           eq(shifts.employeeId, employee.id), lt(shifts.startsAt, input.endsAt), gt(shifts.endsAt, input.startsAt),
@@ -157,7 +187,7 @@ export async function applyOperation(user: User, raw: unknown) {
         if (input.employeeId) {
           const employeeId = input.employeeId;
           const [shift] = await db.select({ id: shifts.id }).from(shifts).innerJoin(users, eq(users.id, shifts.employeeId)).where(and(
-            eq(shifts.employeeId, employeeId), eq(users.role, "employee"),
+            eq(shifts.employeeId, employeeId), eq(users.role, "employee"), eq(users.active, true),
             lte(shifts.startsAt, window.startsAt), gte(shifts.endsAt, window.endsAt),
           )).limit(1);
           if (!shift) throw new PortalError("The employee needs a shift covering the whole appointment.");
