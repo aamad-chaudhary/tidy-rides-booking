@@ -5,12 +5,13 @@ import { appointmentWindows, bookings, catalog, serviceAreas, users } from "@/li
 import { changes, shifts } from "@/lib/db/operations";
 import { queueNotification } from "@/lib/integrations/notifications";
 import { stripeClient } from "@/lib/integrations/payments";
+import { allUsZipsEnabled, customerZip, nationwideWindowZip, windowMatchesZip } from "@/lib/booking/coverage";
 import { nextCleaning } from "@/lib/booking/recurrence";
 import { appOrigin } from "@/lib/integrations/providers";
 import { businessTime } from "./time";
 
 const uuid = z.uuid();
-const zip = z.string().regex(/^\d{5}$/);
+const zip = customerZip;
 const quantity = z.coerce.number().int().min(1).max(2147483647);
 const date = z.string().max(40).transform((value, ctx) => {
   try { return businessTime(value); } catch {
@@ -24,7 +25,7 @@ const schemas = z.discriminatedUnion("action", [
     kind: z.enum(["service", "frequency", "item", "extra"]), name: z.string().trim().min(1).max(120),
     price: z.coerce.number().int().min(0).max(2147483647), maxQuantity: quantity, repeatMonths: z.coerce.number().int().min(0).max(120).default(0), sortOrder: z.coerce.number().int().min(0).max(2147483647), active: z.boolean() }),
   z.object({ action: z.literal("area"), zip, active: z.boolean() }),
-  z.object({ action: z.literal("window"), zip, serviceId: uuid, capacity: quantity, ...range }),
+  z.object({ action: z.literal("window"), zip: zip.or(z.literal(nationwideWindowZip)), serviceId: uuid, capacity: quantity, ...range }),
   z.object({ action: z.literal("window-settings"), id: uuid, capacity: quantity, active: z.boolean() }),
   z.object({ action: z.literal("employee"), email: z.string().trim().toLowerCase().pipe(z.email().max(254)) }),
   z.object({ action: z.literal("shift"), employeeId: uuid, ...range }),
@@ -88,6 +89,10 @@ export async function applyOperation(user: User, raw: unknown) {
           .onConflictDoUpdate({ target: serviceAreas.zip, set: { active: input.active } });
         break;
       case "window": {
+        if (input.zip === nationwideWindowZip) {
+          if (!allUsZipsEnabled()) throw new PortalError("Nationwide ZIP coverage is disabled.");
+          await db.insert(serviceAreas).values({ zip: nationwideWindowZip }).onConflictDoNothing();
+        }
         const [area] = await db.select().from(serviceAreas).where(and(eq(serviceAreas.zip, input.zip), eq(serviceAreas.active, true)));
         const [service] = await db.select().from(catalog).where(and(eq(catalog.id, input.serviceId), eq(catalog.kind, "service"), eq(catalog.active, true)));
         if (!area || !service) throw new PortalError("Choose an active ZIP and service.");
@@ -227,11 +232,13 @@ export async function applyOperation(user: User, raw: unknown) {
         if (original.startsAt <= new Date()) throw new PortalError("This appointment has already started.");
         if (input.windowId) {
           const [target] = await db.select().from(appointmentWindows).where(and(
-            eq(appointmentWindows.id, input.windowId), eq(appointmentWindows.zip, original.zip),
+            eq(appointmentWindows.id, input.windowId),
             eq(appointmentWindows.serviceId, original.serviceId), ne(appointmentWindows.id, original.id),
             eq(appointmentWindows.active, true), gt(appointmentWindows.startsAt, new Date()),
           ));
-          if (!target) throw new PortalError("Choose a different window for the same service.");
+          if (!target || !windowMatchesZip(target.zip, booking.serviceZip ?? original.zip)) {
+            throw new PortalError("Choose a different window for the same service.");
+          }
         }
         const [created] = await db.insert(changes).values({ bookingId: booking.id, windowId: input.windowId || null, reason: input.reason })
           .onConflictDoNothing().returning();
@@ -247,12 +254,12 @@ export async function applyOperation(user: User, raw: unknown) {
           if (booking.status !== "confirmed" || original.startsAt <= new Date()) throw new PortalError("The existing appointment can no longer be changed.");
           if (change.windowId) {
             const [target] = await db.select().from(appointmentWindows).where(eq(appointmentWindows.id, change.windowId)).for("update");
-            if (!target?.active || target.startsAt <= new Date() || target.zip !== original.zip || target.serviceId !== original.serviceId) {
+            if (!target?.active || target.startsAt <= new Date() || !windowMatchesZip(target.zip, booking.serviceZip ?? original.zip) || target.serviceId !== original.serviceId) {
               throw new PortalError("The requested window is no longer available.");
             }
             const [area] = await db.select().from(serviceAreas).where(and(eq(serviceAreas.zip, target.zip), eq(serviceAreas.active, true))).for("share");
             const [service] = await db.select().from(catalog).where(and(eq(catalog.id, target.serviceId), eq(catalog.active, true))).for("share");
-            if (!area || !service) throw new PortalError("The service or area is no longer available.");
+            if ((!area && target.zip !== nationwideWindowZip) || !service) throw new PortalError("The service or area is no longer available.");
             const [{ occupied }] = await db.select({ occupied: count() }).from(bookings)
               .where(and(eq(bookings.windowId, target.id), ne(bookings.status, "cancelled")));
             if (occupied >= target.capacity) throw new PortalError("The requested window is full.");

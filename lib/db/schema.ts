@@ -56,6 +56,7 @@ export const bookings = pgTable("bookings", {
   requestId: uuid("request_id").notNull().unique(),
   requestHash: text("request_hash").notNull(),
   windowId: uuid("window_id").notNull().references(() => appointmentWindows.id),
+  serviceZip: char("service_zip", { length: 5 }),
   customerId: uuid("customer_id").references(() => users.id),
   employeeId: uuid("employee_id").references(() => users.id),
   name: text().notNull(),

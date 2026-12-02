@@ -18,7 +18,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
   const cards = await Promise.all(shown.map(async ({ booking, window }) => {
     const pending = requests.some((request) => request.bookingId === booking.id && request.status === "pending");
     const canChange = booking.status === "confirmed" && window.startsAt > new Date() && !pending;
-    const alternatives = canChange ? (await listWindows({ zip: window.zip, serviceId: window.serviceId })).windows.filter((item) => item.id !== window.id) : [];
+    const alternatives = canChange ? (await listWindows({ zip: booking.serviceZip ?? window.zip, serviceId: window.serviceId })).windows.filter((item) => item.id !== window.id) : [];
     return <BookingCard key={booking.id} booking={booking} window={window} showPayment>
       {requests.filter((request) => request.bookingId === booking.id).map((request) => <p key={request.id} className="text-sm">
         {request.windowId ? "Reschedule" : "Cancellation"} request · {displayStatus(request.status)}

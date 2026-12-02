@@ -15,7 +15,7 @@ export async function GET(request: Request) {
     id: booking.id, status: booking.status, startsAt: window.startsAt, endsAt: window.endsAt,
     lines: booking.lines,
     ...(user.role !== "employee" ? { total: booking.total, currency: booking.currency, paymentMethod: booking.paymentMethod, paymentStatus: booking.paymentStatus, paidAt: booking.paidAt, refundedAmount: booking.refundedAmount } : {}),
-    ...(user.role !== "customer" ? { name: booking.name, address: booking.address, zip: window.zip, phone: booking.phone, notes: booking.notes } : {}),
+    ...(user.role !== "customer" ? { name: booking.name, address: booking.address, zip: booking.serviceZip ?? window.zip, phone: booking.phone, notes: booking.notes } : {}),
   })), { headers: privateHeaders });
 }
 

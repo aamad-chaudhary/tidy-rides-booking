@@ -140,7 +140,7 @@ try {
     ...process.env, NEXT_TELEMETRY_DISABLED: "1", APP_ORIGIN: base, DATABASE_URL: connectionString,
     ADMIN_PASSWORD_EMAIL: "", ADMIN_PASSWORD_HASH: "",
     BOOKING_CURRENCY: "USD", BOOKING_TIME_ZONE: "America/Los_Angeles", BOOKING_TERMS_URL: termsUrl, BOOKING_TAX_BASIS_POINTS: "100",
-    BOOKING_ALLOW_CASH: "true", BOOKING_ALLOW_CARD: "true", STRIPE_SECRET_KEY: "sk_test_fixture",
+    BOOKING_ALLOW_ALL_US_ZIPS: "true", BOOKING_ALLOW_CASH: "true", BOOKING_ALLOW_CARD: "true", STRIPE_SECRET_KEY: "sk_test_fixture",
     STRIPE_WEBHOOK_SECRET: secret, RESEND_API_KEY: "local_resend_key", EMAIL_FROM: "Tidy Rides <sender@example.test>",
     TWILIO_ACCOUNT_SID: "ACfixture", TWILIO_API_KEY: "SKfixture", TWILIO_API_SECRET: "fixture",
     TWILIO_MESSAGING_SERVICE_SID: "MGfixture", NOTIFICATION_WORKER_SECRET: workerSecret,
@@ -276,6 +276,21 @@ try {
   await customer.page.waitForURL(base + "/sign-in");
   assert.equal((await customer.context.request.get(base + "/api/portal")).status(), 401);
   console.log("Passed notification delivery, transient SMS retry, and sign-out checks");
+  const nationalStart = day(10);
+  const nationalEnd = new Date(Date.parse(nationalStart) + 3600000).toISOString();
+  await operate(operator.context, { action: "window", zip: "00000", serviceId: service, capacity: 1, startsAt: nationalStart, endsAt: nationalEnd });
+  const lookup = async (zip) => (await fetch(base + "/api/availability?zip=" + zip + "&serviceId=" + service)).json();
+  const firstZip = await lookup("10001");
+  const otherZip = await lookup("96813");
+  assert.equal(firstZip.covered, true);
+  assert.equal(firstZip.windows.length, 1);
+  assert.equal(otherZip.windows[0].id, firstZip.windows[0].id);
+  const nationalRequest = { ...card, requestId: randomUUID(), paymentMethod: "cash", zip: "10001", windowId: firstZip.windows[0].id };
+  const nationwideBooking = await details(await book(nationalRequest), 201);
+  await details(await book({ ...nationalRequest, requestId: randomUUID(), zip: "96813" }), 409);
+  const { rows: [savedZip] } = await database.query("select service_zip from bookings where id=$1", [nationwideBooking.id]);
+  assert.equal(savedZip.service_zip, "10001");
+  console.log("Passed nationwide coverage, shared capacity, and saved customer ZIP checks.");
 } finally {
   await browser?.close();
   if (app) {

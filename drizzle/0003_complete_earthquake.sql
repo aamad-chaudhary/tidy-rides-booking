@@ -1,0 +1,1 @@
+ALTER TABLE "bookings" ADD COLUMN "service_zip" char(5);

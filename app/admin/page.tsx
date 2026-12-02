@@ -1,6 +1,7 @@
-import { and, asc, eq, gt } from "drizzle-orm";
+import { asc, eq, gt } from "drizzle-orm";
 import { redirect } from "next/navigation";
 import { adminPasswordEnabled } from "@/lib/auth/admin-password";
+import { allUsZipsEnabled, nationwideWindowZip } from "@/lib/booking/coverage";
 import { currentUser } from "@/lib/auth/session";
 import { getDb } from "@/lib/db";
 import { changes, shifts } from "@/lib/db/operations";
@@ -57,7 +58,9 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
       .where(eq(changes.status, "pending")).orderBy(asc(changes.createdAt)).limit(50),
   ]);
   const activeServices = entries.filter((entry) => entry.active && entry.kind === "service");
-  const activeAreas = areas.filter((area) => area.active);
+  const nationwide = allUsZipsEnabled();
+  const listedAreas = areas.filter((area) => area.zip !== nationwideWindowZip);
+  const activeAreas = listedAreas.filter((area) => area.active);
   const employeeOptions = staff.map((employee) => <option key={employee.id} value={employee.id}>{employee.email}</option>);
 
   return <Portal title="Admin portal" email={user.email} links={nav}>
@@ -136,17 +139,17 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
       </article>)}
     </Panel>
     <Panel id="windows" title="Appointment windows">
-      {activeServices.length && activeAreas.length ? <OperationForm operation="window" label="Publish window">
+      {activeServices.length && (nationwide || activeAreas.length > 0) ? <OperationForm operation="window" label="Publish window">
         <div className="grid gap-3 sm:grid-cols-3">
           <Select name="serviceId" label="Service" required>{activeServices.map((entry) => <option value={entry.id} key={entry.id}>{entry.name}</option>)}</Select>
-          <Select name="zip" label="ZIP code" required>{activeAreas.map((area) => <option key={area.zip}>{area.zip}</option>)}</Select>
+          <Select name="zip" label="ZIP coverage" required>{nationwide && <option value={nationwideWindowZip}>All US ZIP codes</option>}{activeAreas.map((area) => <option key={area.zip}>{area.zip}</option>)}</Select>
           <Input type="number" min={1} name="capacity" label="Capacity" required />
         </div>
         <DateFields />
       </OperationForm> : <p className="text-muted">Add an active service and ZIP before publishing windows.</p>}
       <div className="mt-5 grid gap-2">
         {windows.map(({ window, name }) => <details key={window.id} className="rounded-lg border border-edge p-3">
-          <summary className="cursor-pointer">{rangeLabel(window.startsAt, window.endsAt)} · {name} · {window.zip}{!window.active && " · Inactive"}</summary>
+          <summary className="cursor-pointer">{rangeLabel(window.startsAt, window.endsAt)} · {name} · {window.zip === nationwideWindowZip ? "Nationwide" : window.zip}{!window.active && " · Inactive"}</summary>
           <OperationForm operation="window-settings" label="Save window" className="mt-3">
             <input type="hidden" name="id" value={window.id} /><Input type="number" min={1} name="capacity" label="Capacity" defaultValue={window.capacity} required />
             <Toggle label="Accept bookings" checked={window.active} />
@@ -155,11 +158,12 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
       </div>
     </Panel>
     <Panel id="coverage" title="ZIP coverage">
+      {nationwide && <p className="mb-3 text-sm text-muted">All US ZIP codes are enabled for nationwide windows.</p>}
       <OperationForm operation="area" label="Save ZIP">
         <Input name="zip" label="ZIP code" inputMode="numeric" pattern="[0-9]{5}" required />
         <Toggle label="Accept bookings" checked />
       </OperationForm>
-      <ul className="mt-4 flex flex-wrap gap-2">{areas.map((area) => <li key={area.zip} className="rounded-lg bg-cream px-3 py-1 text-sm">
+      <ul className="mt-4 flex flex-wrap gap-2">{listedAreas.map((area) => <li key={area.zip} className="rounded-lg bg-cream px-3 py-1 text-sm">
         {area.zip} · {area.active ? "Active" : "Inactive"}
       </li>)}</ul>
     </Panel>

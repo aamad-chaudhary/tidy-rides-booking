@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { and, asc, count, eq, gt, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@/lib/db";
 import { appointmentWindows, bookings, catalog, serviceAreas, users, type BookingLine } from "@/lib/db/schema";
+import { allUsZipsEnabled, customerZip, nationwideWindowZip } from "./coverage";
 import { taxFor } from "./price";
 import { bookingConfig } from "./config";
 import { paymentMethods, checkout } from "@/lib/integrations/payments";
@@ -10,7 +11,7 @@ import { queueNotification } from "@/lib/integrations/notifications";
 import { smsEnabled } from "@/lib/integrations/providers";
 
 const uuid = z.uuid();
-export const coverageQuery = z.object({ zip: z.string().regex(/^\d{5}$/), serviceId: uuid });
+export const coverageQuery = z.object({ zip: customerZip, serviceId: uuid });
 export const bookingInput = coverageQuery.extend({
   requestId: uuid,
   paymentMethod: z.enum(["cash", "card"]).optional(),
@@ -41,13 +42,15 @@ export function listCatalog() {
 export async function listWindows({ zip, serviceId }: z.infer<typeof coverageQuery>) {
   const db = getDb();
   const [area] = await db.select().from(serviceAreas).where(and(eq(serviceAreas.zip, zip), eq(serviceAreas.active, true)));
-  if (!area) return { covered: false, windows: [] };
+  const nationwide = allUsZipsEnabled();
+  if (!area && !nationwide) return { covered: false, windows: [] };
   const windows = await db.select({
     id: appointmentWindows.id, startsAt: appointmentWindows.startsAt, endsAt: appointmentWindows.endsAt,
   }).from(appointmentWindows)
     .innerJoin(catalog, eq(catalog.id, appointmentWindows.serviceId))
     .where(and(
-      eq(appointmentWindows.zip, zip), eq(appointmentWindows.serviceId, serviceId),
+      or(area ? eq(appointmentWindows.zip, zip) : undefined, nationwide ? eq(appointmentWindows.zip, nationwideWindowZip) : undefined),
+      eq(appointmentWindows.serviceId, serviceId),
       eq(appointmentWindows.active, true), eq(catalog.active, true), eq(catalog.kind, "service"),
       gt(appointmentWindows.startsAt, new Date()),
       sql`${appointmentWindows.capacity} > (
@@ -78,7 +81,8 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
     if (config.termsUrl !== input.termsUrl) throw new BookingError("The terms have changed. Reload the form to review them.", 409);
 
     const [window] = await tx.select().from(appointmentWindows).where(and(
-      eq(appointmentWindows.id, input.windowId), eq(appointmentWindows.zip, input.zip),
+      eq(appointmentWindows.id, input.windowId),
+      or(eq(appointmentWindows.zip, input.zip), allUsZipsEnabled() ? eq(appointmentWindows.zip, nationwideWindowZip) : undefined),
       eq(appointmentWindows.serviceId, input.serviceId), eq(appointmentWindows.active, true),
     )).for("update");
     if (!window || window.startsAt <= new Date()) throw new BookingError("Choose another appointment window.", 409);
@@ -86,7 +90,9 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
     const [area] = await tx.select().from(serviceAreas).where(and(
       eq(serviceAreas.zip, input.zip), eq(serviceAreas.active, true),
     )).for("share");
-    if (!area) throw new BookingError("This ZIP is outside the service area.", 422);
+    if (!area && (window.zip !== nationwideWindowZip || !allUsZipsEnabled())) {
+      throw new BookingError("This ZIP is outside the service area.", 422);
+    }
 
     const [{ occupied }] = await tx.select({ occupied: count() }).from(bookings)
       .where(and(eq(bookings.windowId, window.id), ne(bookings.status, "cancelled")));
@@ -130,7 +136,7 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
       paymentStatus: card ? "pending" : "due",
       status: card ? "awaiting_payment" : "confirmed",
       checkoutExpiresAt: card ? new Date(Date.now() + 45 * 60_000) : null,
-      requestId: input.requestId, requestHash, windowId: window.id,
+      requestId: input.requestId, requestHash, windowId: window.id, serviceZip: input.zip,
       name: input.name, email: input.email, phone: input.phone, address: input.address, notes: input.notes,
       currency: config.currency, termsUrl: input.termsUrl, total, tax, repeatMonths, lines, smsConsent: input.smsConsent,
     }).returning();
