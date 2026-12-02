@@ -1,5 +1,7 @@
 import { and, asc, eq, gt } from "drizzle-orm";
-import { requireRole } from "@/lib/auth/session";
+import { redirect } from "next/navigation";
+import { adminPasswordEnabled } from "@/lib/auth/admin-password";
+import { currentUser } from "@/lib/auth/session";
 import { getDb } from "@/lib/db";
 import { changes, shifts } from "@/lib/db/operations";
 import { appointmentWindows, bookings, catalog, serviceAreas, users } from "@/lib/db/schema";
@@ -36,7 +38,9 @@ function CatalogEditor({ entry }: { entry?: typeof catalog.$inferSelect }) {
 }
 
 export default async function Page({ searchParams }: { searchParams: Promise<{ page?: string }> }) {
-  const user = await requireRole("admin");
+  const user = await currentUser();
+  if (!user) redirect(adminPasswordEnabled() ? "/admin/login" : "/sign-in");
+  if (user.role !== "admin") redirect("/" + user.role);
   const page = pageNumber((await searchParams).page);
   const db = getDb();
   const [entries, areas, windows, staff, schedule, jobs, pending] = await Promise.all([

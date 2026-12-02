@@ -28,3 +28,7 @@ Set `BOOKING_EMBED_ORIGINS` to the comma-separated list of exact HTTPS origins b
 Run `npm run typecheck` and `npm run test:platform`. Install Chromium with `npx playwright install chromium` if the machine has no supported installed browser. Use `BROWSER_EXECUTABLE` to provide a specific Chromium executable. The platform test applies migrations to an isolated PGlite database and runs the production build, Chromium and local Stripe, Resend and Twilio fixtures. Before launch, repeat payment, email and SMS flows with the business's test accounts and verify delivery, webhook routing and scheduling in the deployed environment.
 
 See [architecture](docs/architecture.md) and the [implementation roadmap](docs/roadmap.md).
+
+### Admin password sign-in
+
+Set ADMIN_PASSWORD_EMAIL to a provisioned admin address and ADMIN_PASSWORD_HASH to a 16-byte hex salt, a colon, and a 64-byte hex digest produced by Node scrypt with that salt as a string. Keep the hash in the server environment. Open /admin/login to sign in. Staff and customer email-link sign-in is available separately.

@@ -1,0 +1,48 @@
+import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+import { and, eq, gt, lte, sql } from "drizzle-orm";
+import { getDb } from "@/lib/db";
+import { users } from "@/lib/db/schema";
+import { loginLinks } from "./schema";
+import { startPasswordSession } from "./session";
+
+const derive = promisify(scrypt);
+
+function credentials() {
+  const email = process.env.ADMIN_PASSWORD_EMAIL?.trim().toLowerCase();
+  const match = /^([a-f0-9]{32}):([a-f0-9]{128})$/.exec(process.env.ADMIN_PASSWORD_HASH ?? "");
+  return email && match ? { email, salt: match[1], digest: Buffer.from(match[2], "hex") } : null;
+}
+
+export function adminPasswordEnabled() {
+  return credentials() !== null;
+}
+
+export async function signInAdmin(email: string, password: string) {
+  const config = credentials();
+  if (!config || email !== config.email) return false;
+  const key = "admin-password:" + config.email;
+  const db = getDb();
+  const now = new Date();
+  const permitted = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+    await tx.delete(loginLinks).where(and(eq(loginLinks.email, key), lte(loginLinks.expiresAt, now)));
+    const attempts = await tx.select({ digest: loginLinks.digest }).from(loginLinks)
+      .where(and(eq(loginLinks.email, key), gt(loginLinks.expiresAt, now))).limit(5);
+    if (attempts.length >= 5) return false;
+    await tx.insert(loginLinks).values({
+      digest: randomBytes(32).toString("hex"), email: key, usedAt: now,
+      expiresAt: new Date(now.getTime() + 15 * 60_000),
+    });
+    return true;
+  });
+  if (!permitted) return false;
+  const candidate = await derive(password, config.salt, 64) as Buffer;
+  if (!timingSafeEqual(candidate, config.digest)) return false;
+  const [admin] = await db.select({ id: users.id }).from(users)
+    .where(and(eq(users.email, email), eq(users.role, "admin")));
+  if (!admin) return false;
+  await startPasswordSession(admin.id);
+  await db.delete(loginLinks).where(eq(loginLinks.email, key));
+  return true;
+}

@@ -64,10 +64,22 @@ export async function finishLogin(value: string) {
     return verified;
   });
   if (!user) return null;
+  await setSessionCookie(secret);
+  return user;
+}
+
+async function setSessionCookie(secret: string) {
   (await cookies()).set(cookieName, secret, {
     httpOnly: true, sameSite: "lax", path: "/", secure: appOrigin()?.startsWith("https:") ?? true, maxAge: lifetime,
   });
-  return user;
+}
+
+export async function startPasswordSession(userId: string) {
+  const secret = token();
+  await getDb().insert(sessions).values({
+    digest: hash(secret), userId, expiresAt: new Date(Date.now() + lifetime * 1000),
+  });
+  await setSessionCookie(secret);
 }
 
 export async function currentUser() {
