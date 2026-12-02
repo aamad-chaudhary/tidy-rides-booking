@@ -21,7 +21,6 @@ const email = "customer@example.test";
 const adminEmail = "admin@example.test";
 const employeeEmail = "employee@example.test";
 const unrelatedEmail = "other@example.test";
-const termsUrl = "https://example.test/terms";
 const secret = "whsec_local_fixture";
 const workerSecret = "local-fixture-worker-key-not-used-in-production";
 const messages = [];
@@ -70,6 +69,7 @@ const reservePort = createServer();
 const appPort = await listen(reservePort);
 await new Promise((resolve) => reservePort.close(resolve));
 const base = "http://127.0.0.1:" + appPort;
+const termsUrl = base + "/booking-terms/v1";
 const database = new PGlite();
 const socket = new PGLiteSocketServer({ db: database, host: "127.0.0.1", port: 0, maxConnections: 32 });
 let app, browser, pool;
@@ -139,7 +139,7 @@ try {
   const env = {
     ...process.env, NEXT_TELEMETRY_DISABLED: "1", APP_ORIGIN: base, DATABASE_URL: connectionString,
     ADMIN_PASSWORD_EMAIL: "", ADMIN_PASSWORD_HASH: "",
-    BOOKING_CURRENCY: "USD", BOOKING_TIME_ZONE: "America/Los_Angeles", BOOKING_TERMS_URL: termsUrl, BOOKING_TAX_BASIS_POINTS: "100",
+    BOOKING_CURRENCY: "USD", BOOKING_TIME_ZONE: "America/Los_Angeles", BOOKING_TERMS_URL: "", BOOKING_TAX_BASIS_POINTS: "100",
     BOOKING_ALLOW_ALL_US_ZIPS: "true", BOOKING_ALLOW_CASH: "true", BOOKING_ALLOW_CARD: "true", STRIPE_SECRET_KEY: "sk_test_fixture",
     STRIPE_WEBHOOK_SECRET: secret, RESEND_API_KEY: "local_resend_key", EMAIL_FROM: "Tidy Rides <sender@example.test>",
     TWILIO_ACCOUNT_SID: "ACfixture", TWILIO_API_KEY: "SKfixture", TWILIO_API_SECRET: "fixture",
@@ -178,12 +178,22 @@ try {
   await mobile.getByLabel("Phone", { exact: true }).fill("+15550000000");
   await mobile.getByLabel("Service address").fill("100 Fixture Street");
   await mobile.getByLabel("Send booking updates by SMS.", { exact: false }).check();
-  await mobile.getByLabel("I accept the", { exact: false }).check();
+  const termsLink = mobile.getByRole("link", { name: "Booking terms" });
+  await termsLink.click();
+  await mobile.getByRole("dialog", { name: "Booking terms" }).waitFor();
+  await mobile.getByRole("button", { name: "Close", exact: true }).click();
+  await mobile.getByRole("button", { name: "Book appointment" }).click();
+  await mobile.getByRole("alert").getByText("Open and accept the booking terms", { exact: false }).waitFor();
+  await termsLink.click();
+  await mobile.getByRole("button", { name: "Accept booking terms" }).click();
+  await mobile.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.equal(mobile.url(), base + "/book");
   await mobile.getByRole("button", { name: "Book appointment" }).click();
   await mobile.getByRole("heading", { name: "Your booking is confirmed" }).waitFor();
-  const { rows: [cash] } = await database.query("select id, total, tax from bookings where email = $1", [email]);
+  const { rows: [cash] } = await database.query("select id, total, tax, terms_url from bookings where email = $1", [email]);
   assert.equal(cash.total, 7575);
   assert.equal(cash.tax, 75);
+  assert.equal(cash.terms_url, termsUrl);
   await mobile.close();
   console.log("Passed mobile booking, pricing, and embed smoke checks");
 

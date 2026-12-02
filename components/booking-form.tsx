@@ -3,6 +3,7 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import type { catalog as catalogTable } from "@/lib/db/schema";
 import { taxFor } from "@/lib/booking/price";
+import { BookingTermsDialog } from "./booking-terms-dialog";
 import { Button } from "./ui/button";
 
 type Catalog = (typeof catalogTable.$inferSelect)[];
@@ -19,7 +20,7 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
   catalog: Catalog;
   methods: { cash: boolean; card: boolean };
   smsAvailable: boolean;
-  config: { currency: string; scale: number; timeZone: string; termsUrl: string; taxBasisPoints: number };
+  config: { currency: string; scale: number; timeZone: string; termsUrl: string; useTermsDialog: boolean; taxBasisPoints: number };
 }) {
   const services = catalog.filter((row) => row.kind === "service");
   const frequencies = catalog.filter((row) => row.kind === "frequency");
@@ -37,6 +38,7 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
   const [reference, setReference] = useState<string>();
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "card">(methods.cash ? "cash" : "card");
   const [checkoutUrl, setCheckoutUrl] = useState<string>();
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const selectionKey = zip + "/" + serviceId;
@@ -89,6 +91,10 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
     event.preventDefault();
     if (!selectedWindow || submitting || !items.length) return;
     const fields = new FormData(event.currentTarget);
+    if (!fields.has("terms")) {
+      setError("Open and accept the booking terms before submitting.");
+      return;
+    }
     const id = requestId ?? crypto.randomUUID();
     setRequestId(id);
     setError("");
@@ -203,9 +209,10 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
             onChange={() => setPaymentMethod("card")} /> Pay by card using Stripe Checkout</label>}
         </div>
         {smsAvailable && <label className="mt-4 flex items-start gap-2"><input className="mt-1" type="checkbox" name="sms" /> Send booking updates by SMS. Include your phone country code above.</label>}
-        <label className="mt-3 flex items-start gap-2"><input className="mt-1" type="checkbox" name="terms" required />
+        {config.useTermsDialog ? <BookingTermsDialog url={config.termsUrl} accepted={acceptedTerms}
+          onAccept={() => { setAcceptedTerms(true); setError(""); }} /> : <label className="mt-3 flex items-start gap-2"><input className="mt-1" type="checkbox" name="terms" required />
           <span>I accept the <a className="underline" href={config.termsUrl} target="_blank" rel="noreferrer">booking terms</a>.</span>
-        </label>
+        </label>}
       </Section>
     </div>
     <aside className="rounded-xl border border-edge bg-white p-5 lg:sticky lg:top-6">
