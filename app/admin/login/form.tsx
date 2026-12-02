@@ -4,10 +4,12 @@ import { useActionState } from "react";
 import { Button } from "@/components/ui/button";
 import { loginWithPassword } from "./actions";
 
-export function AdminLoginForm() {
-  const [message, action, pending] = useActionState(loginWithPassword, "");
+export function AdminLoginForm({ login = loginWithPassword, emailLabel = "Admin email" }: {
+  login?: typeof loginWithPassword; emailLabel?: string;
+ } = {}) {
+  const [message, action, pending] = useActionState(login, "");
   return <form action={action} className="grid gap-4">
-    <label className="grid gap-1">Admin email
+    <label className="grid gap-1">{emailLabel}
       <input name="email" type="email" autoComplete="username" required className="rounded-lg border border-edge p-3" />
     </label>
     <label className="grid gap-1">Password

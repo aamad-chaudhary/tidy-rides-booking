@@ -1,3 +1,4 @@
+import { staffCapacityEnabled } from "@/lib/booking/staffing";
 import { asc, eq, gt } from "drizzle-orm";
 import { redirect } from "next/navigation";
 import { adminPasswordEnabled } from "@/lib/auth/admin-password";
@@ -59,6 +60,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
   ]);
   const activeServices = entries.filter((entry) => entry.active && entry.kind === "service");
   const nationwide = allUsZipsEnabled();
+  const staffed = staffCapacityEnabled();
   const listedAreas = areas.filter((area) => area.zip !== nationwideWindowZip);
   const activeAreas = listedAreas.filter((area) => area.active);
   const employeeOptions = staff.map((employee) => <option key={employee.id} value={employee.id}>{employee.email}</option>);
@@ -70,7 +72,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
         {booking.status === "confirmed" && window.endsAt > new Date() && <OperationForm operation="assign" label="Save assignment">
           <input type="hidden" name="bookingId" value={booking.id} />
           <Select name="employeeId" label="Assigned employee" defaultValue={booking.employeeId ?? ""}>
-            <option value="">Unassigned</option>{employeeOptions}
+            {(!staffed || !booking.employeeId) && <option value="" disabled={staffed}>Unassigned</option>}{employeeOptions}
           </Select>
         </OperationForm>}
         {booking.status === "confirmed" && <details className="rounded-lg border border-edge p-3">
@@ -139,11 +141,12 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
       </article>)}
     </Panel>
     <Panel id="windows" title="Appointment windows">
+      {staffed && <p className="mb-3 text-sm text-muted">Capacity follows contractor shifts and existing bookings.</p>}
       {activeServices.length && (nationwide || activeAreas.length > 0) ? <OperationForm operation="window" label="Publish window">
         <div className="grid gap-3 sm:grid-cols-3">
           <Select name="serviceId" label="Service" required>{activeServices.map((entry) => <option value={entry.id} key={entry.id}>{entry.name}</option>)}</Select>
           <Select name="zip" label="ZIP coverage" required>{nationwide && <option value={nationwideWindowZip}>All US ZIP codes</option>}{activeAreas.map((area) => <option key={area.zip}>{area.zip}</option>)}</Select>
-          <Input type="number" min={1} name="capacity" label="Capacity" required />
+          {staffed ? <input type="hidden" name="capacity" value="1" /> : <Input type="number" min={1} name="capacity" label="Capacity" required />}
         </div>
         <DateFields />
       </OperationForm> : <p className="text-muted">Add an active service and ZIP before publishing windows.</p>}
@@ -151,7 +154,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
         {windows.map(({ window, name }) => <details key={window.id} className="rounded-lg border border-edge p-3">
           <summary className="cursor-pointer">{rangeLabel(window.startsAt, window.endsAt)} · {name} · {window.zip === nationwideWindowZip ? "Nationwide" : window.zip}{!window.active && " · Inactive"}</summary>
           <OperationForm operation="window-settings" label="Save window" className="mt-3">
-            <input type="hidden" name="id" value={window.id} /><Input type="number" min={1} name="capacity" label="Capacity" defaultValue={window.capacity} required />
+            <input type="hidden" name="id" value={window.id} />{staffed ? <input type="hidden" name="capacity" value={window.capacity} /> : <Input type="number" min={1} name="capacity" label="Capacity" defaultValue={window.capacity} required />}
             <Toggle label="Accept bookings" checked={window.active} />
           </OperationForm>
         </details>)}

@@ -10,7 +10,11 @@ const derive = promisify(scrypt);
 
 function credentials() {
   const email = process.env.ADMIN_PASSWORD_EMAIL?.trim().toLowerCase();
-  const match = /^([a-f0-9]{32}):([a-f0-9]{128})$/.exec(process.env.ADMIN_PASSWORD_HASH ?? "");
+  return email ? parseHash(email, process.env.ADMIN_PASSWORD_HASH) : null;
+}
+
+function parseHash(email: string, value: string | null | undefined) {
+  const match = /^([a-f0-9]{32}):([a-f0-9]{128})$/.exec(value ?? "");
   return email && match ? { email, salt: match[1], digest: Buffer.from(match[2], "hex") } : null;
 }
 
@@ -21,7 +25,21 @@ export function adminPasswordEnabled() {
 export async function signInAdmin(email: string, password: string) {
   const config = credentials();
   if (!config || email !== config.email) return false;
-  const key = "admin-password:" + config.email;
+  const [admin] = await getDb().select({ id: users.id }).from(users)
+    .where(and(eq(users.email, email), eq(users.role, "admin")));
+  return admin ? authenticate(admin.id, config, password) : false;
+}
+
+export async function signInEmployee(email: string, password: string) {
+  const [employee] = await getDb().select({ id: users.id, hash: users.passwordHash }).from(users)
+    .where(and(eq(users.email, email), eq(users.role, "employee")));
+  if (!employee) return false;
+  const config = parseHash(email, employee.hash);
+  return config ? authenticate(employee.id, config, password) : false;
+}
+
+async function authenticate(userId: string, config: NonNullable<ReturnType<typeof parseHash>>, password: string) {
+  const key = "staff-password:" + config.email;
   const db = getDb();
   const now = new Date();
   const permitted = await db.transaction(async (tx) => {
@@ -39,10 +57,7 @@ export async function signInAdmin(email: string, password: string) {
   if (!permitted) return false;
   const candidate = await derive(password, config.salt, 64) as Buffer;
   if (!timingSafeEqual(candidate, config.digest)) return false;
-  const [admin] = await db.select({ id: users.id }).from(users)
-    .where(and(eq(users.email, email), eq(users.role, "admin")));
-  if (!admin) return false;
-  await startPasswordSession(admin.id);
+  await startPasswordSession(userId);
   await db.delete(loginLinks).where(eq(loginLinks.email, key));
   return true;
 }

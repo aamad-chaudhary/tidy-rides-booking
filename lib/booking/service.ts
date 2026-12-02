@@ -4,6 +4,7 @@ import { z } from "zod";
 import { getDb } from "@/lib/db";
 import { appointmentWindows, bookings, catalog, serviceAreas, users, type BookingLine } from "@/lib/db/schema";
 import { allUsZipsEnabled, customerZip, nationwideWindowZip } from "./coverage";
+import { availableStaff, staffCapacityEnabled, staffForWindow } from "./staffing";
 import { taxFor } from "./price";
 import { bookingConfig } from "./config";
 import { paymentMethods, checkout } from "@/lib/integrations/payments";
@@ -53,7 +54,7 @@ export async function listWindows({ zip, serviceId }: z.infer<typeof coverageQue
       eq(appointmentWindows.serviceId, serviceId),
       eq(appointmentWindows.active, true), eq(catalog.active, true), eq(catalog.kind, "service"),
       gt(appointmentWindows.startsAt, new Date()),
-      sql`${appointmentWindows.capacity} > (
+      staffCapacityEnabled() ? sql`exists (${availableStaff(appointmentWindows.startsAt, appointmentWindows.endsAt)})` : sql`${appointmentWindows.capacity} > (
         select count(*) from ${bookings}
         where ${bookings.windowId} = ${appointmentWindows.id} and ${bookings.status} <> 'cancelled'
       )`,
@@ -71,6 +72,7 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
   const requestHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
 
   const booking = await getDb().transaction(async (tx) => {
+    if (staffCapacityEnabled()) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('tidy-operations', 0))`);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${input.requestId}, 0))`);
     const [prior] = await tx.select().from(bookings)
       .where(eq(bookings.requestId, input.requestId));
@@ -94,9 +96,16 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
       throw new BookingError("This ZIP is outside the service area.", 422);
     }
 
-    const [{ occupied }] = await tx.select({ occupied: count() }).from(bookings)
-      .where(and(eq(bookings.windowId, window.id), ne(bookings.status, "cancelled")));
-    if (occupied >= window.capacity) throw new BookingError("That window is full. Check availability again.", 409);
+    let employeeId: string | undefined;
+    if (staffCapacityEnabled()) {
+      const [available] = (await tx.execute<{ id: string }>(sql`${staffForWindow(window)} limit 1`)).rows;
+      if (!available) throw new BookingError("No contractors are available for that window. Choose another time.", 409);
+      employeeId = available.id;
+    } else {
+      const [{ occupied }] = await tx.select({ occupied: count() }).from(bookings)
+        .where(and(eq(bookings.windowId, window.id), ne(bookings.status, "cancelled")));
+      if (occupied >= window.capacity) throw new BookingError("That window is full. Check availability again.", 409);
+    }
 
     const requested = [
       { id: input.serviceId, kind: "service", quantity: 1 },
@@ -131,7 +140,7 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
       eq(users.email, input.email), eq(users.role, "customer"), isNotNull(users.emailVerifiedAt),
     ));
     const [created] = await tx.insert(bookings).values({
-      customerId: customer?.id,
+      customerId: customer?.id, employeeId,
       paymentMethod: method,
       paymentStatus: card ? "pending" : "due",
       status: card ? "awaiting_payment" : "confirmed",

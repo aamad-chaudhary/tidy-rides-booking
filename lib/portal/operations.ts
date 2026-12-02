@@ -6,6 +6,7 @@ import { changes, shifts } from "@/lib/db/operations";
 import { queueNotification } from "@/lib/integrations/notifications";
 import { stripeClient } from "@/lib/integrations/payments";
 import { allUsZipsEnabled, customerZip, nationwideWindowZip, windowMatchesZip } from "@/lib/booking/coverage";
+import { staffCapacityEnabled, staffForWindow } from "@/lib/booking/staffing";
 import { nextCleaning } from "@/lib/booking/recurrence";
 import { appOrigin } from "@/lib/integrations/providers";
 import { businessTime } from "./time";
@@ -111,7 +112,7 @@ export async function applyOperation(user: User, raw: unknown) {
         const [{ occupied }] = await db.select({ occupied: count() }).from(bookings).where(and(
           eq(bookings.windowId, window.id), ne(bookings.status, "cancelled"),
         ));
-        if (input.capacity < occupied) throw new PortalError("Capacity must cover existing bookings.");
+        if (!staffCapacityEnabled() && input.capacity < occupied) throw new PortalError("Capacity must cover existing bookings.");
         await db.update(appointmentWindows).set({ capacity: input.capacity, active: input.active }).where(eq(appointmentWindows.id, window.id));
         break;
       }
@@ -152,6 +153,7 @@ export async function applyOperation(user: User, raw: unknown) {
         if (!booking || booking.status !== "confirmed") throw new PortalError("Only confirmed bookings can be assigned.");
         const [window] = await db.select().from(appointmentWindows).where(eq(appointmentWindows.id, booking.windowId));
         if (window.endsAt <= new Date()) throw new PortalError("This appointment has already ended.");
+        if (!input.employeeId && staffCapacityEnabled()) throw new PortalError("Choose a replacement contractor for this booking.");
         if (input.employeeId) {
           const employeeId = input.employeeId;
           const [shift] = await db.select({ id: shifts.id }).from(shifts).innerJoin(users, eq(users.id, shifts.employeeId)).where(and(
@@ -162,7 +164,7 @@ export async function applyOperation(user: User, raw: unknown) {
           const [conflict] = await db.select({ id: bookings.id }).from(bookings)
             .innerJoin(appointmentWindows, eq(bookings.windowId, appointmentWindows.id)).where(and(
               eq(bookings.employeeId, employeeId), ne(bookings.id, booking.id),
-              or(eq(bookings.status, "confirmed"), eq(bookings.status, "in_progress")),
+              ne(bookings.status, "cancelled"),
               lt(appointmentWindows.startsAt, window.endsAt), gt(appointmentWindows.endsAt, window.startsAt),
             )).limit(1);
           if (conflict) throw new PortalError("The employee has another job during this window.");
@@ -260,10 +262,17 @@ export async function applyOperation(user: User, raw: unknown) {
             const [area] = await db.select().from(serviceAreas).where(and(eq(serviceAreas.zip, target.zip), eq(serviceAreas.active, true))).for("share");
             const [service] = await db.select().from(catalog).where(and(eq(catalog.id, target.serviceId), eq(catalog.active, true))).for("share");
             if ((!area && target.zip !== nationwideWindowZip) || !service) throw new PortalError("The service or area is no longer available.");
-            const [{ occupied }] = await db.select({ occupied: count() }).from(bookings)
-              .where(and(eq(bookings.windowId, target.id), ne(bookings.status, "cancelled")));
-            if (occupied >= target.capacity) throw new PortalError("The requested window is full.");
-            await db.update(bookings).set({ windowId: target.id, employeeId: null }).where(eq(bookings.id, booking.id));
+            let employeeId: string | null = null;
+            if (staffCapacityEnabled()) {
+              const [available] = (await db.execute<{ id: string }>(sql`${staffForWindow(target, booking.id)} limit 1`)).rows;
+              if (!available) throw new PortalError("No contractors are available for the requested window.");
+              employeeId = available.id;
+            } else {
+              const [{ occupied }] = await db.select({ occupied: count() }).from(bookings)
+                .where(and(eq(bookings.windowId, target.id), ne(bookings.status, "cancelled")));
+              if (occupied >= target.capacity) throw new PortalError("The requested window is full.");
+            }
+            await db.update(bookings).set({ windowId: target.id, employeeId }).where(eq(bookings.id, booking.id));
           } else {
             await db.update(bookings).set({ status: "cancelled", employeeId: null }).where(eq(bookings.id, booking.id));
           }

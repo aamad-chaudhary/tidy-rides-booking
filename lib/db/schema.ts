@@ -12,6 +12,7 @@ export const users = pgTable("users", {
   id: uuid().defaultRandom().primaryKey(),
   email: text().notNull().unique(),
   role: role().notNull().default("customer"),
+  passwordHash: text("password_hash"),
   emailVerifiedAt: timestamp("email_verified_at", { withTimezone: true }),
 });
 
