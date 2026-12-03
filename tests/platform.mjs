@@ -128,7 +128,7 @@ try {
 
   const [service, frequency, item, employee, admin, stain, odor] = Array.from({ length: 7 }, () => randomUUID());
   await database.query("insert into users (id,email,role) values ($1,$2,'employee'),($3,$4,'admin')", [employee, employeeEmail, admin, adminEmail]);
-  await database.query("insert into catalog (id,kind,name,price,max_quantity,repeat_months) values ($1,'service','Pickup',500,1,0),($2,'frequency','Every 3 months',0,1,3),($3,'item','Stroller',7000,2,0),($4,'extra','Stain Treatment',1000,1,0),($5,'extra','Odor Removal',1500,1,0)", [service, frequency, item, stain, odor]);
+  await database.query("insert into catalog (id,kind,name,price,max_quantity,repeat_months) values ($1,'service','Pickup & Delivery',500,1,0),($2,'frequency','Every 3 months',0,1,3),($3,'item','Stroller',7000,2,0),($4,'extra','Stain Treatment',1000,1,0),($5,'extra','Odor Removal',1500,1,0)", [service, frequency, item, stain, odor]);
   await database.query("insert into catalog_item_extras (item_id,extra_id) values ($1,$2),($1,$3)", [item, stain, odor]);
   await database.query("insert into service_areas (zip) values ('92626')");
   const day = (days) => new Date(Date.now() + days * 86400000).toISOString();
@@ -267,6 +267,42 @@ try {
   await operate(outsider.context, { action: "item-extras", itemId: item, extraIds: [stain] }, 403);
   await operate(operator.context, { action: "item-extras", itemId: item, extraIds: [service] }, 422);
   await operator.page.goto(base + "/admin", { waitUntil: "networkidle" });
+  await operator.page.getByRole("heading", { name: "Dashboard", exact: true }).waitFor();
+  assert.equal(await operator.page.getByRole("heading", { name: "Catalog and pricing", exact: true }).count(), 0);
+  await operator.page.getByRole("heading", { name: "Booking trends" }).waitFor();
+  assert.ok(Number(await operator.page.getByText("Bookings created", { exact: true }).first().locator("xpath=following-sibling::dd").textContent()) > 0);
+  await operator.page.getByRole("link", { name: "7 days" }).click();
+  await operator.page.getByRole("link", { name: "7 days", current: "page" }).waitFor();
+  const fixtureMonth = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit",
+  }).format(new Date(day(2)));
+  const calendarContractor = randomUUID();
+  const calendarEmail = "calendar@example.test";
+  const legacyService = randomUUID();
+  const legacyWindow = randomUUID();
+  await database.query("insert into users (id,email,role) values ($1,$2,'employee')", [calendarContractor, calendarEmail]);
+  await database.query("insert into shifts (employee_id,starts_at,ends_at) select $1,starts_at,ends_at from appointment_windows where id=$2",
+    [calendarContractor, windows[0]]);
+  await database.query("insert into catalog (id,kind,name,price) values ($1,'service','Drop Off',0)", [legacyService]);
+  await database.query("insert into appointment_windows (id,zip,service_id,starts_at,ends_at,capacity) select $1,zip,$2,starts_at,ends_at,1 from appointment_windows where id=$3",
+    [legacyWindow, legacyService, windows[0]]);
+  const legacyAvailability = await fetch(base + "/api/availability?zip=92626&serviceId=" + legacyService);
+  assert.equal(legacyAvailability.status, 200);
+  assert.deepEqual((await legacyAvailability.json()).windows, []);
+  await operator.page.getByRole("link", { name: "Shift calendar" }).click();
+  await operator.page.getByRole("heading", { name: "Shift calendar", exact: true }).waitFor();
+  await operator.page.getByLabel("Month", { exact: true }).fill(fixtureMonth);
+  await operator.page.getByLabel("Filter by contractor").selectOption(calendarContractor);
+  await operator.page.getByRole("button", { name: "Apply filters" }).click();
+  await operator.page.locator("table summary").filter({ hasText: calendarEmail }).first().waitFor();
+  await operator.page.getByRole("link", { name: "Appointment windows" }).click();
+  await operator.page.getByRole("heading", { name: "Appointment windows", exact: true }).waitFor();
+  await operator.page.getByLabel("Month", { exact: true }).fill(fixtureMonth);
+  await operator.page.getByLabel("Filter by contractor").selectOption(calendarContractor);
+  await operator.page.getByRole("button", { name: "Apply filters" }).click();
+  await operator.page.getByText("Showing windows fully covered", { exact: false }).waitFor();
+  assert.deepEqual(await operator.page.locator("table input[name=id]").evaluateAll((fields) => [...new Set(fields.map((field) => field.value))]), [windows[0]]);
+  await operator.page.getByRole("link", { name: "Catalog and pricing" }).click();
   await operator.page.getByText("Stroller · item", { exact: true }).click();
   const extrasSettings = operator.page.getByRole("group", { name: "Available extras for Stroller" });
   await extrasSettings.getByLabel("Odor Removal").uncheck();

@@ -1,74 +1,70 @@
 import { staffCapacityEnabled } from "@/lib/booking/staffing";
-import { asc, eq, gt } from "drizzle-orm";
+import { and, asc, eq, inArray, or } from "drizzle-orm";
 import { redirect } from "next/navigation";
 import { adminPasswordEnabled } from "@/lib/auth/admin-password";
 import { allUsZipsEnabled, nationwideWindowZip } from "@/lib/booking/coverage";
+import { pickupAndDeliveryService } from "@/lib/booking/fulfillment";
 import { currentUser } from "@/lib/auth/session";
 import { getDb } from "@/lib/db";
-import { changes, shifts } from "@/lib/db/operations";
+import { changes } from "@/lib/db/operations";
 import { appointmentWindows, bookings, catalog, catalogItemExtras, serviceAreas, users } from "@/lib/db/schema";
 import { portalBookings } from "@/lib/portal/operations";
 import { BookingCard, ProgressForm } from "@/components/portal/booking";
 import { OperationForm } from "@/components/portal/form";
-import { DateFields, Input, Panel, Pagination, Portal, Select, Toggle, pageNumber, rangeLabel } from "@/components/portal/shared";
+import { DateFields, Input, Panel, Pagination, Select, Toggle, pageNumber, rangeLabel } from "@/components/portal/shared";
 
-const nav = [
-  { href: "#jobs", label: "Bookings" },
-  { href: "#requests", label: "Change requests" },
-  { href: "#schedule", label: "Staff and shifts" },
-  { href: "#windows", label: "Appointment windows" },
-  { href: "#coverage", label: "ZIP coverage" },
-  { href: "#catalog", label: "Catalog" },
-];
+import { AdminShell } from "@/components/portal/admin-shell";
+import { AdminDashboard } from "@/components/portal/admin-dashboard";
+import { AdminSchedule } from "@/components/portal/admin-calendar";
 
 function CatalogEditor({ entry }: { entry?: typeof catalog.$inferSelect }) {
   return <OperationForm operation="catalog" label={entry ? "Save entry" : "Add entry"}>
     {entry && <><input type="hidden" name="id" value={entry.id} /><input type="hidden" name="kind" value={entry.kind} /></>}
     {!entry && <Select label="Type" name="kind">
-      <option value="service">Service option</option><option value="frequency">Frequency</option>
       <option value="item">Item</option><option value="extra">Extra</option>
     </Select>}
-    <Input label="Name" name="name" defaultValue={entry?.name} required maxLength={120} />
+    {entry?.kind === "service" ? <input type="hidden" name="name" value={entry.name} /> :
+      <Input label="Name" name="name" defaultValue={entry?.name} required maxLength={120} />}
     <div className="grid gap-3 sm:grid-cols-3">
       <Input label="Price in minor units" type="number" name="price" min={0} defaultValue={entry?.price ?? 0} required />
       <Input label="Maximum quantity" type="number" name="maxQuantity" min={1} defaultValue={entry?.maxQuantity ?? 1} required />
       <Input label="Display order" type="number" name="sortOrder" min={0} defaultValue={entry?.sortOrder ?? 0} required />
     </div>
-    {(!entry || entry.kind === "frequency") ? <Input label="Repeat reminder interval in months (0 for none)" type="number" name="repeatMonths" min={0} max={120} defaultValue={entry?.repeatMonths ?? 0} required /> : <input type="hidden" name="repeatMonths" value="0" />}
+    <input type="hidden" name="repeatMonths" value="0" />
     <Toggle label="Visible in booking" checked={entry?.active ?? true} />
   </OperationForm>;
 }
 
-export default async function Page({ searchParams }: { searchParams: Promise<{ page?: string }> }) {
+type AdminParams = { module?: string; page?: string; month?: string; contractor?: string; range?: string };
+
+export default async function Page({ searchParams }: { searchParams: Promise<AdminParams> }) {
   const user = await currentUser();
   if (!user) redirect(adminPasswordEnabled() ? "/admin/login" : "/sign-in");
   if (user.role !== "admin") redirect("/" + user.role);
-  const page = pageNumber((await searchParams).page);
-  const db = getDb();
-  const [entries, areas, windows, staff, schedule, jobs, pending, itemExtras] = await Promise.all([
-    db.select().from(catalog).orderBy(asc(catalog.kind), asc(catalog.sortOrder), asc(catalog.name)),
-    db.select().from(serviceAreas).orderBy(asc(serviceAreas.zip)),
-    db.select({ window: appointmentWindows, name: catalog.name }).from(appointmentWindows)
-      .innerJoin(catalog, eq(appointmentWindows.serviceId, catalog.id)).where(gt(appointmentWindows.endsAt, new Date()))
-      .orderBy(asc(appointmentWindows.startsAt)).limit(100),
-    db.select().from(users).where(eq(users.role, "employee")).orderBy(asc(users.email)),
-    db.select({ shift: shifts, email: users.email }).from(shifts).innerJoin(users, eq(shifts.employeeId, users.id))
-      .where(gt(shifts.endsAt, new Date())).orderBy(asc(shifts.startsAt)).limit(100),
-    portalBookings(user, 21, (page - 1) * 20),
-    db.select({ change: changes, booking: bookings }).from(changes).innerJoin(bookings, eq(changes.bookingId, bookings.id))
-      .where(eq(changes.status, "pending")).orderBy(asc(changes.createdAt)).limit(50),
-    db.select().from(catalogItemExtras),
-  ]);
-  const extras = entries.filter((entry) => entry.kind === "extra");
-  const activeServices = entries.filter((entry) => entry.active && entry.kind === "service");
-  const nationwide = allUsZipsEnabled();
-  const staffed = staffCapacityEnabled();
-  const listedAreas = areas.filter((area) => area.zip !== nationwideWindowZip);
-  const activeAreas = listedAreas.filter((area) => area.active);
-  const employeeOptions = staff.filter((employee) => employee.active).map((employee) => <option key={employee.id} value={employee.id}>{employee.email}</option>);
+  const query = await searchParams;
+  const selected = query.module ?? "dashboard";
+  return <AdminShell selected={selected} email={user.email}>
+    {selected === "jobs" ? <Jobs user={user} page={pageNumber(query.page)} />
+      : selected === "requests" ? <Requests />
+      : selected === "contractors" ? <Contractors />
+      : selected === "schedule" || selected === "windows" ? <AdminSchedule module={selected} query={query} />
+      : selected === "coverage" ? <Coverage />
+      : selected === "catalog" ? <Catalog />
+      : <AdminDashboard range={query.range} />}
+  </AdminShell>;
+}
 
-  return <Portal title="Admin portal" email={user.email} links={nav}>
-    <Panel id="jobs" title="Bookings">
+function getStaff() {
+  return getDb().select({
+    id: users.id, email: users.email, active: users.active, hasPassword: users.passwordHash,
+  }).from(users).where(eq(users.role, "employee")).orderBy(asc(users.email));
+}
+
+async function Jobs({ user, page }: { user: NonNullable<Awaited<ReturnType<typeof currentUser>>>; page: number }) {
+  const [staff, jobs] = await Promise.all([getStaff(), portalBookings(user, 21, (page - 1) * 20)]);
+  const staffed = staffCapacityEnabled();
+  const employeeOptions = staff.filter((employee) => employee.active).map((employee) => <option key={employee.id} value={employee.id}>{employee.email}</option>);
+  return <Panel id="jobs" title="Bookings">
       {!jobs.length && <p className="text-muted">No bookings on this page.</p>}
       {jobs.slice(0, 20).map(({ booking, window }) => <BookingCard key={booking.id} booking={booking} window={window} showContact showPayment>
         {booking.status === "confirmed" && window.endsAt > new Date() && <OperationForm operation="assign" label="Save assignment">
@@ -96,12 +92,18 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
             </OperationForm>}
         </div>
       </BookingCard>)}
-      <Pagination page={page} next={jobs.length > 20} />
-    </Panel>
-    <Panel id="requests" title="Change requests">
+      <Pagination page={page} next={jobs.length > 20} href="?module=jobs" />
+    </Panel>;
+}
+
+async function Requests() {
+  const pending = await getDb().select({ change: changes, booking: bookings, target: appointmentWindows })
+    .from(changes).innerJoin(bookings, eq(changes.bookingId, bookings.id))
+    .leftJoin(appointmentWindows, eq(changes.windowId, appointmentWindows.id))
+    .where(eq(changes.status, "pending")).orderBy(asc(changes.createdAt)).limit(50);
+  return <Panel id="requests" title="Change requests">
       {!pending.length && <p className="text-muted">No pending requests.</p>}
-      {pending.map(({ change, booking }) => {
-        const target = windows.find(({ window }) => window.id === change.windowId)?.window;
+      {pending.map(({ change, booking, target }) => {
         return <article key={change.id} className="grid gap-2 border-t border-edge py-4 first:border-t-0">
           <h3 className="font-semibold">{booking.name} · {change.windowId ? "Reschedule" : "Cancellation"}</h3>
           <p className="text-sm">{change.reason}</p>
@@ -116,20 +118,22 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
           </OperationForm>
         </article>;
       })}
-    </Panel>
-    <Panel id="schedule" title="Staff and shifts">
-      <div className="grid gap-7 md:grid-cols-2">
-        <div>
-          <h3 className="mb-3 font-semibold">Add employee</h3>
-          <OperationForm operation="employee" label="Add employee">
-            <Input name="email" label="Employee email" type="email" required />
+    </Panel>;
+}
+
+async function Contractors() {
+  const staff = await getStaff();
+  return <Panel id="contractors" title="Manage contractors">
+    <h3 className="mb-3 font-semibold">Add contractor</h3>
+          <OperationForm operation="employee" label="Add contractor">
+            <Input name="email" label="Contractor email" type="email" required />
           </OperationForm>
           <div className="mt-4 grid gap-2">
             {staff.map((employee) => <details key={employee.id} className="rounded-lg border border-edge p-3">
               <summary className="cursor-pointer break-all text-sm font-medium">
                 {employee.email} · {employee.active ? "Active" : "Inactive"}
               </summary>
-              <OperationForm operation="employee-password" label={employee.passwordHash ? "Reset password" : "Set password"} className="mt-3">
+              <OperationForm operation="employee-password" label={employee.hasPassword ? "Reset password" : "Set password"} className="mt-3">
                 <input type="hidden" name="employeeId" value={employee.id} />
                 <Input name="password" label="New password (at least 14 characters)" type="password"
                   autoComplete="new-password" required minLength={14} maxLength={256} />
@@ -140,44 +144,14 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
               </OperationForm>
             </details>)}
           </div>
-        </div>
-        <div>
-          <h3 className="mb-3 font-semibold">Schedule a shift</h3>
-          {employeeOptions.length ? <OperationForm operation="shift" label="Add shift">
-            <Select name="employeeId" label="Employee" required>{employeeOptions}</Select><DateFields />
-          </OperationForm> : <p className="text-muted">Add an employee before scheduling shifts.</p>}
-        </div>
-      </div>
-      <h3 className="mt-6 mb-2 font-semibold">Upcoming shifts</h3>
-      {!schedule.length && <p className="text-muted">No upcoming shifts.</p>}
-      {schedule.map(({ shift, email }) => <article key={shift.id} className="grid gap-2 border-t border-edge py-3 text-sm">
-        <p>{email} · {rangeLabel(shift.startsAt, shift.endsAt)}</p>
-        {shift.startsAt > new Date() && <OperationForm operation="remove-shift" label="Remove shift">
-          <input type="hidden" name="id" value={shift.id} />
-        </OperationForm>}
-      </article>)}
-    </Panel>
-    <Panel id="windows" title="Appointment windows">
-      {staffed && <p className="mb-3 text-sm text-muted">Capacity follows contractor shifts and existing bookings.</p>}
-      {activeServices.length && (nationwide || activeAreas.length > 0) ? <OperationForm operation="window" label="Publish window">
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Select name="serviceId" label="Service" required>{activeServices.map((entry) => <option value={entry.id} key={entry.id}>{entry.name}</option>)}</Select>
-          <Select name="zip" label="ZIP coverage" required>{nationwide && <option value={nationwideWindowZip}>All US ZIP codes</option>}{activeAreas.map((area) => <option key={area.zip}>{area.zip}</option>)}</Select>
-          {staffed ? <input type="hidden" name="capacity" value="1" /> : <Input type="number" min={1} name="capacity" label="Capacity" required />}
-        </div>
-        <DateFields />
-      </OperationForm> : <p className="text-muted">Add an active service and ZIP before publishing windows.</p>}
-      <div className="mt-5 grid gap-2">
-        {windows.map(({ window, name }) => <details key={window.id} className="rounded-lg border border-edge p-3">
-          <summary className="cursor-pointer">{rangeLabel(window.startsAt, window.endsAt)} · {name} · {window.zip === nationwideWindowZip ? "Nationwide" : window.zip}{!window.active && " · Inactive"}</summary>
-          <OperationForm operation="window-settings" label="Save window" className="mt-3">
-            <input type="hidden" name="id" value={window.id} />{staffed ? <input type="hidden" name="capacity" value={window.capacity} /> : <Input type="number" min={1} name="capacity" label="Capacity" defaultValue={window.capacity} required />}
-            <Toggle label="Accept bookings" checked={window.active} />
-          </OperationForm>
-        </details>)}
-      </div>
-    </Panel>
-    <Panel id="coverage" title="ZIP coverage">
+  </Panel>;
+}
+
+async function Coverage() {
+  const areas = await getDb().select().from(serviceAreas).orderBy(asc(serviceAreas.zip));
+  const nationwide = allUsZipsEnabled();
+  const listedAreas = areas.filter((area) => area.zip !== nationwideWindowZip);
+  return <Panel id="coverage" title="ZIP coverage">
       {nationwide && <p className="mb-3 text-sm text-muted">All US ZIP codes are enabled for nationwide windows.</p>}
       <OperationForm operation="area" label="Save ZIP">
         <Input name="zip" label="ZIP code" inputMode="numeric" pattern="[0-9]{5}" required />
@@ -186,8 +160,17 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
       <ul className="mt-4 flex flex-wrap gap-2">{listedAreas.map((area) => <li key={area.zip} className="rounded-lg bg-cream px-3 py-1 text-sm">
         {area.zip} · {area.active ? "Active" : "Inactive"}
       </li>)}</ul>
-    </Panel>
-    <Panel id="catalog" title="Catalog and pricing">
+    </Panel>;
+}
+
+async function Catalog() {
+  const db = getDb();
+  const [entries, itemExtras] = await Promise.all([
+    db.select().from(catalog).where(or(inArray(catalog.kind, ["item", "extra"]), and(eq(catalog.kind, "service"), pickupAndDeliveryService))).orderBy(asc(catalog.sortOrder), asc(catalog.name)),
+    db.select().from(catalogItemExtras),
+  ]);
+  const extras = entries.filter((entry) => entry.kind === "extra");
+  return <Panel id="catalog" title="Catalog and pricing">
       <details className="mb-4 rounded-lg border border-edge p-3">
         <summary className="mb-2 cursor-pointer font-semibold">New catalog entry</summary><CatalogEditor />
       </details>
@@ -210,6 +193,5 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
           </div>}
         </details>)}
       </div>
-    </Panel>
-  </Portal>;
+    </Panel>;
 }

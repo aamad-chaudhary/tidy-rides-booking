@@ -73,9 +73,9 @@ export function pageNumber(value: string | undefined) {
   return value && /^\d{1,5}$/.test(value) ? Math.max(1, Number(value)) : 1;
 }
 
-export function Pagination({ page, next }: { page: number; next: boolean }) {
+export function Pagination({ page, next, href = "" }: { page: number; next: boolean; href?: string }) {
   return (page > 1 || next) && <nav className="mt-5 flex gap-4" aria-label="Booking pages">
-    {page > 1 && <a href={"?page=" + (page - 1)} className="underline">Previous page</a>}
-    {next && <a href={"?page=" + (page + 1)} className="underline">Next page</a>}
+    {page > 1 && <a href={(href ? href + "&" : "?") + "page=" + (page - 1)} className="underline">Previous page</a>}
+    {next && <a href={(href ? href + "&" : "?") + "page=" + (page + 1)} className="underline">Next page</a>}
   </nav>;
 }

@@ -2,6 +2,7 @@ import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, s
 import { z } from "zod";
 import { hashPassword } from "@/lib/auth/admin-password";
 import { loginLinks, sessions } from "@/lib/auth/schema";
+import { pickupAndDeliveryService } from "@/lib/booking/fulfillment";
 import { getDb } from "@/lib/db";
 import { appointmentWindows, bookings, catalog, catalogItemExtras, serviceAreas, users } from "@/lib/db/schema";
 import { changes, shifts } from "@/lib/db/operations";
@@ -117,7 +118,8 @@ export async function applyOperation(user: User, raw: unknown) {
           await db.insert(serviceAreas).values({ zip: nationwideWindowZip }).onConflictDoNothing();
         }
         const [area] = await db.select().from(serviceAreas).where(and(eq(serviceAreas.zip, input.zip), eq(serviceAreas.active, true)));
-        const [service] = await db.select().from(catalog).where(and(eq(catalog.id, input.serviceId), eq(catalog.kind, "service"), eq(catalog.active, true)));
+        const [service] = await db.select().from(catalog).where(and(eq(catalog.id, input.serviceId), eq(catalog.kind, "service"),
+          eq(catalog.active, true), pickupAndDeliveryService));
         if (!area || !service) throw new PortalError("Choose an active ZIP and service.");
         const [overlapping] = await db.select({ id: appointmentWindows.id }).from(appointmentWindows).where(and(
           eq(appointmentWindows.zip, input.zip), eq(appointmentWindows.serviceId, input.serviceId),

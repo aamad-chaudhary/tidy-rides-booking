@@ -5,6 +5,7 @@ import { getDb } from "@/lib/db";
 import { appointmentWindows, bookings, catalog, catalogItemExtras, serviceAreas, users, type BookingLine } from "@/lib/db/schema";
 import { allUsZipsEnabled, customerZip, nationwideWindowZip } from "./coverage";
 import { availableStaff, staffCapacityEnabled, staffForWindow } from "./staffing";
+import { pickupAndDeliveryService } from "./fulfillment";
 import { taxFor } from "./price";
 import { bookingConfig } from "./config";
 import { paymentMethods, checkout } from "@/lib/integrations/payments";
@@ -41,8 +42,8 @@ export class BookingError extends Error {
 }
 
 export function listCatalog() {
-  return getDb().select().from(catalog).where(eq(catalog.active, true))
-    .orderBy(asc(catalog.sortOrder), asc(catalog.name));
+  return getDb().select().from(catalog).where(and(eq(catalog.active, true), or(ne(catalog.kind, "service"), pickupAndDeliveryService)))
+    .orderBy(asc(catalog.sortOrder), asc(catalog.name), asc(catalog.id));
 }
 
 export function listItemExtras() {
@@ -61,7 +62,7 @@ export async function listWindows({ zip, serviceId }: z.infer<typeof coverageQue
     .where(and(
       or(area ? eq(appointmentWindows.zip, zip) : undefined, nationwide ? eq(appointmentWindows.zip, nationwideWindowZip) : undefined),
       eq(appointmentWindows.serviceId, serviceId),
-      eq(appointmentWindows.active, true), eq(catalog.active, true), eq(catalog.kind, "service"),
+      eq(appointmentWindows.active, true), eq(catalog.active, true), eq(catalog.kind, "service"), pickupAndDeliveryService,
       gt(appointmentWindows.startsAt, new Date()),
       staffCapacityEnabled() ? sql`exists (${availableStaff(appointmentWindows.startsAt, appointmentWindows.endsAt)})` : sql`${appointmentWindows.capacity} > (
         select count(*) from ${bookings}
@@ -135,7 +136,8 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
     const extraIds = input.items.flatMap((item) => item.unitExtras?.flat() ?? []);
     if (extraIds.length > 1000) throw new BookingError("Too many extras in one booking.", 422);
     const ids = [...new Set([...mainIds, ...extraIds])];
-    const rows = await tx.select().from(catalog).where(and(eq(catalog.active, true), inArray(catalog.id, ids)))
+    const rows = await tx.select().from(catalog).where(and(eq(catalog.active, true), inArray(catalog.id, ids),
+      or(ne(catalog.kind, "service"), pickupAndDeliveryService)))
       .orderBy(asc(catalog.id)).for("share");
     const catalogById = new Map(rows.map((row) => [row.id, row]));
     const lines = requested.map(({ id, kind, quantity }): BookingLine => {
