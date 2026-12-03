@@ -65,6 +65,7 @@ export const bookings = pgTable("bookings", {
   email: text().notNull(),
   phone: text().notNull(),
   address: text().notNull(),
+  additionalContact: jsonb("additional_contact").$type<{ secondaryEmail?: string; secondaryPhone?: string; apartment?: string }>(),
   notes: text().notNull(),
   lines: jsonb().$type<BookingLine[]>().notNull(),
   currency: char({ length: 3 }).notNull(),

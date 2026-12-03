@@ -25,6 +25,9 @@ export const bookingInput = coverageQuery.extend({
   email: z.email().max(254).transform((email) => email.toLowerCase()),
   phone: z.string().trim().min(7).max(32),
   address: z.string().trim().min(1).max(500),
+  secondaryEmail: z.email().max(254).optional(),
+  secondaryPhone: z.string().trim().min(7).max(32).optional(),
+  apartment: z.string().trim().min(1).max(80).optional(),
   notes: z.string().trim().max(2000),
   smsConsent: z.boolean(),
   termsAccepted: z.literal(true),
@@ -147,6 +150,9 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
       checkoutExpiresAt: card ? new Date(Date.now() + 45 * 60_000) : null,
       requestId: input.requestId, requestHash, windowId: window.id, serviceZip: input.zip,
       name: input.name, email: input.email, phone: input.phone, address: input.address, notes: input.notes,
+      additionalContact: input.secondaryEmail || input.secondaryPhone || input.apartment ? {
+        secondaryEmail: input.secondaryEmail, secondaryPhone: input.secondaryPhone, apartment: input.apartment,
+      } : undefined,
       currency: config.currency, termsUrl: input.termsUrl, total, tax, repeatMonths, lines, smsConsent: input.smsConsent,
     }).returning();
     if (!card) await queueNotification(tx, created, "confirmed", "Your Tidy Rides cleaning is booked.");

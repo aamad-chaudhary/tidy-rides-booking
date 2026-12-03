@@ -4,17 +4,31 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import type { catalog as catalogTable } from "@/lib/db/schema";
 import { taxFor } from "@/lib/booking/price";
 import { BookingTermsDialog } from "./booking-terms-dialog";
+import { BookingCalendar } from "./booking-calendar";
+import { BookingIcon } from "./booking-icons";
 import { Button } from "./ui/button";
 
 type Catalog = (typeof catalogTable.$inferSelect)[];
 type Window = { id: string; startsAt: string; endsAt: string };
-const inputStyle = "min-h-11 w-full rounded-lg border border-edge bg-white px-3 py-2";
+const itemIcons: Record<string, string> = {
+  "Infant Car Seat": "seat", "Convertible Car Seat": "seat", "Booster Seat": "seat",
+  "Stroller": "stroller", "Car Seat Base": "base", "Travel System": "stroller",
+};
+const extraIcons: Record<string, string> = {
+  "Stain Treatment": "drop", "Odor Removal": "wind", "Fabric Protection": "shield",
+};
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
-  return <fieldset className="min-w-0 border-b border-edge px-5 pt-3 pb-5 sm:px-7">
-    <legend className="px-1 pt-5 font-semibold">{title}</legend>{children}
-  </fieldset>;
+  return <section className="booking-section"><h2>{title}</h2>{children}</section>;
 }
+
+const questions = [
+  ["How does pickup and delivery work?", "Choose Pickup & Delivery and enter the address where we should collect and return your items."],
+  ["How long does cleaning take?", "We’ll confirm the return timing for your order after pickup."],
+  ["What products do you use?", "If you have a product sensitivity or specific care instructions, add them to your booking notes."],
+  ["Which areas do you serve?", "Enter your ZIP code and check availability to see appointment windows in your area."],
+  ["Can I reschedule my booking online?", "Sign in to request a change before your appointment starts. A new time is subject to availability."],
+];
 
 export function BookingForm({ catalog, config, methods, smsAvailable }: {
   catalog: Catalog;
@@ -28,6 +42,7 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
   const [frequencyId, setFrequency] = useState(frequencies[0].id);
   const [zip, setZip] = useState("");
   const [windows, setWindows] = useState<Window[]>([]);
+  const [day, setDay] = useState("");
   const [windowId, setWindow] = useState("");
   const [availability, setAvailability] = useState("");
   const [checkedKey, setCheckedKey] = useState("");
@@ -43,6 +58,9 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
   const [submitting, setSubmitting] = useState(false);
   const selectionKey = zip + "/" + serviceId;
   const visibleWindows = selectionKey === checkedKey ? windows : [];
+  const dayFormatter = new Intl.DateTimeFormat("sv-SE", { timeZone: config.timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
+  const dateKey = (window: Window) => dayFormatter.format(new Date(window.startsAt));
+  const availableDays = [...new Set(visibleWindows.map(dateKey))];
   const selectedWindow = visibleWindows.find((window) => window.id === windowId);
   const items = Object.entries(quantities).filter(([, quantity]) => quantity > 0)
     .map(([id, quantity]) => ({ id, quantity }));
@@ -61,12 +79,15 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
     timeZone: config.timeZone, weekday: "short", month: "short", day: "numeric",
     hour: "numeric", minute: "2-digit", timeZoneName: "short",
   });
+  const time = new Intl.DateTimeFormat("en-US", { timeZone: config.timeZone, hour: "numeric", minute: "2-digit" });
+  const labelTime = (window: Window) => time.format(new Date(window.startsAt)) + " – " + time.format(new Date(window.endsAt));
   const labelWindow = (window: Window) => date.formatRange(new Date(window.startsAt), new Date(window.endsAt));
 
   async function checkAvailability() {
     setChecking(true);
     setCheckedKey("");
     setWindows([]);
+    setDay("");
     setWindow("");
     setAvailability("");
     try {
@@ -105,8 +126,10 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           requestId: id, paymentMethod, zip, serviceId, windowId, frequencyId, items, extras, expectedTotal: total,
-          name: fields.get("name"), email: fields.get("email"), phone: fields.get("phone"),
-          address: fields.get("address"), notes: fields.get("notes"), smsConsent: fields.has("sms"),
+          name: [fields.get("firstName"), fields.get("lastName")].map((value) => String(value ?? "").trim()).filter(Boolean).join(" "),
+          email: fields.get("email"), phone: fields.get("phone"), address: fields.get("address"),
+          secondaryEmail: fields.get("secondaryEmail") || undefined, secondaryPhone: fields.get("secondaryPhone") || undefined,
+          apartment: fields.get("apartment") || undefined, notes: fields.get("notes"), smsConsent: fields.has("sms"),
           termsAccepted: fields.has("terms"), termsUrl: config.termsUrl,
         }),
       });
@@ -139,96 +162,148 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
     <p>{paymentMethod === "cash" ? "Amount due in cash" : "Total paid"} <strong>{formatPrice(total)}</strong></p>
   </section>;
 
-  return <form onSubmit={submit} className="grid items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-    <div className="rounded-xl border border-edge bg-white">
+  const resetDate = () => { setDay(""); setWindow(""); };
+  const selectedService = services.find((row) => row.id === serviceId);
+  const summaryRows = [
+    ["Industry", "Car Seat and Stroller Cleaning"],
+    ["Service", selectedService?.name ?? "Not selected"],
+    ["Frequency", frequency?.name ?? "Not selected"],
+    ["Items", lines.filter((line) => line.kind === "item").map((line) => line.quantity + " × " + line.name).join(", ") || "None selected"],
+    ["Extras", lines.filter((line) => line.kind === "extra").map((line) => line.name).join(", ") || "None"],
+    ["Pickup", selectedWindow ? labelWindow(selectedWindow) : "Not selected"],
+  ];
+
+  return <form onSubmit={submit} className="booking-columns">
+    <div className="booking-card booking-main-card">
       <Section title="Service area">
-        <label className="block text-sm font-medium" htmlFor="zip">ZIP code</label>
-        <input className={inputStyle + " mt-1 max-w-48"} id="zip" required inputMode="numeric" autoComplete="postal-code"
-          maxLength={5} pattern="[0-9]{5}" value={zip} onChange={(event) => { setZip(event.target.value); setWindow(""); }} />
+        <p>Enter your ZIP code to confirm we service your area and see your pricing.</p>
+        <div className="booking-zip">
+          <label htmlFor="zip">Enter ZIP code for pricing</label>
+          <div>
+            <input className="booking-input" id="zip" required inputMode="numeric" autoComplete="postal-code"
+              maxLength={5} pattern="[0-9]{5}" value={zip} onChange={(event) => { setZip(event.target.value.replace(/\D/g, "").slice(0, 5)); resetDate(); }} />
+            <Button type="button" disabled={!/^\d{5}$/.test(zip) || checking} onClick={checkAvailability}>
+              {checking ? "Checking…" : "Check availability"}
+            </Button>
+          </div>
+        </div>
       </Section>
       <Section title="Service option">
-        <div className="flex flex-wrap gap-2">{services.map((row) => <label key={row.id}
-          className="flex cursor-pointer items-center gap-2 rounded-lg border border-edge px-3 py-2 has-checked:bg-ink has-checked:text-cream">
-          <input type="radio" name="service" checked={row.id === serviceId}
-            onChange={() => { setService(row.id); setWindow(""); }} />{row.name}
-        </label>)}</div>
+        <p>We pick up your items, clean them and return them fresh and ready to go.</p>
+        <div className="booking-choices" role="group" aria-label="Service option">
+          {services.map((row) => <button key={row.id} type="button" className="booking-choice" aria-pressed={row.id === serviceId}
+            onClick={() => { if (row.id !== serviceId) { setService(row.id); resetDate(); } }}>{row.name}</button>)}
+        </div>
       </Section>
       <Section title="Frequency">
-        <select aria-label="Frequency" className={inputStyle} value={frequencyId} onChange={(event) => setFrequency(event.target.value)}>
-          {frequencies.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
-        </select>
-        {Boolean(frequency?.repeatMonths) && <p className="mt-2 text-sm text-muted">We’ll remind you to book again. Each appointment is booked and paid separately.</p>}
+        <div className="booking-choices" role="group" aria-label="Frequency">
+          {frequencies.map((row) => <button key={row.id} type="button" className="booking-choice" aria-pressed={row.id === frequencyId}
+            onClick={() => setFrequency(row.id)}>{row.name}</button>)}
+        </div>
+        {Boolean(frequency?.repeatMonths) && <p>We’ll remind you to book again. Each appointment is booked and paid separately.</p>}
       </Section>
       <Section title="Select your items">
-        <div className="grid gap-2 sm:grid-cols-2">{catalog.filter((row) => row.kind === "item").map((row) =>
-          <label className="flex items-center justify-between gap-3 rounded-lg border border-edge p-3" key={row.id}>
-            <span>{row.name}<span className="block text-sm text-muted">{formatPrice(row.price)} each</span></span>
-            <input type="number" className={inputStyle + " max-w-20"} min={0} max={row.maxQuantity} step={1}
-              aria-label={row.name + " quantity"} value={quantities[row.id] ?? ""}
-              placeholder="0" onChange={(event) => setQuantities({ ...quantities, [row.id]: Number(event.target.value) })} />
-          </label>)}</div>
+        <p>Choose the items you would like cleaned. You can add more than one.</p>
+        <div className="booking-tiles">{catalog.filter((row) => row.kind === "item").map((row) => {
+          const quantity = quantities[row.id] ?? 0;
+          return <article className="booking-tile" key={row.id} data-selected={quantity > 0}>
+            <div className="booking-tile-icon"><BookingIcon kind={itemIcons[row.name] ?? "seat"} /></div>
+            <strong>{row.name}</strong>
+            <span className="booking-item-price">{formatPrice(row.price).replace(/\.00$/, "")} each</span>
+            <div className="booking-stepper">
+              <button type="button" aria-label={"Remove one " + row.name} disabled={!quantity}
+                onClick={() => setQuantities((current) => ({ ...current, [row.id]: Math.max(0, (current[row.id] ?? 0) - 1) }))}>−</button>
+              <output aria-label={row.name + " quantity"}>{quantity}</output>
+              <button type="button" aria-label={"Add one " + row.name} disabled={quantity >= row.maxQuantity}
+                onClick={() => setQuantities((current) => ({ ...current, [row.id]: Math.min(row.maxQuantity, (current[row.id] ?? 0) + 1) }))}>+</button>
+            </div>
+          </article>;
+        })}</div>
       </Section>
       {catalog.some((row) => row.kind === "extra") && <Section title="Select extras">
-        <div className="grid gap-2">{catalog.filter((row) => row.kind === "extra").map((row) => <label key={row.id} className="flex items-center gap-2">
-          <input type="checkbox" checked={extras.includes(row.id)}
-            onChange={(event) => setExtras(event.target.checked ? [...extras, row.id] : extras.filter((id) => id !== row.id))} />
-          {row.name} · {formatPrice(row.price)}
-        </label>)}</div>
+        <p>Optional treatments for tougher jobs.</p>
+        <div className="booking-tiles">{catalog.filter((row) => row.kind === "extra").map((row) => (
+          <button type="button" className="booking-tile booking-extra" key={row.id} aria-pressed={extras.includes(row.id)}
+            onClick={() => setExtras((current) => current.includes(row.id) ? current.filter((id) => id !== row.id) : [...current, row.id])}>
+            <span className="booking-tile-icon"><BookingIcon kind={extraIcons[row.name] ?? "shield"} size={40} /></span>
+            <strong>{row.name} · {formatPrice(row.price).replace(/\.00$/, "")}</strong>
+          </button>
+        ))}</div>
       </Section>}
-      <Section title="Appointment date and time">
-        <Button disabled={!/^\d{5}$/.test(zip) || checking} onClick={checkAvailability}>
-          {checking ? "Checking…" : "Check availability"}
-        </Button>
-        <p className="mt-2 text-sm text-muted" role="status">{selectionKey === checkedKey && availability}</p>
-        {visibleWindows.length > 0 && <select aria-label="Appointment window" required className={inputStyle + " mt-2"}
-          value={windowId} onChange={(event) => setWindow(event.target.value)}>
-          <option value="">Choose a window</option>
-          {visibleWindows.map((window) => <option key={window.id} value={window.id}>{labelWindow(window)}</option>)}
-        </select>}
+      <Section title="Pickup date and time">
+        <p>We will confirm your return date after pickup.</p>
+        <p role="status">{checking ? "Checking appointment availability…" : selectionKey === checkedKey ? availability : "Check availability with your ZIP code to see dates."}</p>
+        <BookingCalendar key={selectionKey} days={availableDays} value={day} onChange={(value) => { setDay(value); setWindow(""); }} />
+        {day && <div className="booking-date-times">
+          <p>Select time</p>
+          <div className="booking-choices" role="group" aria-label="Appointment window">
+            {visibleWindows.filter((window) => dateKey(window) === day).map((window) => (
+              <button type="button" key={window.id} className="booking-choice booking-time" aria-pressed={windowId === window.id}
+                onClick={() => setWindow(window.id)}>{labelTime(window)}</button>
+            ))}
+          </div>
+        </div>}
       </Section>
       <Section title="Customer details">
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="booking-fields">
           {[
-            { name: "name", label: "Full name", type: "text", autocomplete: "name", max: 160 },
-            { name: "email", label: "Email", type: "email", autocomplete: "email", max: 254 },
-            { name: "phone", label: "Phone", type: "tel", autocomplete: "tel", max: 32 },
-            { name: "address", label: "Service address", type: "text", autocomplete: "street-address", max: 500 },
-          ].map((field) => <label className="grid gap-1 text-sm font-medium" key={field.name}>{field.label}
-            <input required name={field.name} type={field.type} autoComplete={field.autocomplete} maxLength={field.max} className={inputStyle} />
+            { name: "firstName", label: "First name", type: "text", autocomplete: "given-name", placeholder: "Ex: James", max: 79, required: true },
+            { name: "lastName", label: "Last name", type: "text", autocomplete: "family-name", placeholder: "Ex: Lee", max: 79, required: true },
+            { name: "email", label: "Email address", type: "email", autocomplete: "email", placeholder: "Ex: example@xyz.com", max: 254, required: true },
+            { name: "secondaryEmail", label: "Secondary email address", type: "email", placeholder: "Ex: example@xyz.com", max: 254 },
+            { name: "phone", label: "Phone no", type: "tel", autocomplete: "tel", placeholder: "Phone No.", max: 32, required: true },
+            { name: "secondaryPhone", label: "Secondary phone no", type: "tel", placeholder: "Phone No.", max: 32 },
+          ].map((field) => <label key={field.name}>{field.label}
+            <input required={field.required} name={field.name} type={field.type} autoComplete={field.autocomplete} placeholder={field.placeholder}
+              maxLength={field.max} className="booking-input" />
           </label>)}
+        </div>
+        {smsAvailable && <label className="booking-check"><input type="checkbox" name="sms" /> Send booking updates by SMS. Include your phone country code above.</label>}
+        <div className="booking-address">
+          <label>Pickup and delivery address<input name="address" required maxLength={500} autoComplete="street-address" placeholder="Type address" className="booking-input" /></label>
+          <label>Apt / Suite<input name="apartment" maxLength={80} autoComplete="address-line2" placeholder="#" className="booking-input" /></label>
         </div>
       </Section>
       <Section title="Special notes or instructions">
-        <textarea name="notes" aria-label="Special notes or instructions" rows={3} maxLength={2000} className={inputStyle} />
+        <label>Would you like to add any notes?
+          <textarea name="notes" placeholder="e.g. Gate code, leave at front door" maxLength={2000} className="booking-input booking-notes" />
+        </label>
       </Section>
       <Section title="Payment information">
-        <div className="grid gap-2">
-          {methods.cash && <label className="flex items-center gap-2"><input type="radio" name="payment" checked={paymentMethod === "cash"}
-            onChange={() => setPaymentMethod("cash")} /> Pay in cash at your appointment</label>}
-          {methods.card && <label className="flex items-center gap-2"><input type="radio" name="payment" checked={paymentMethod === "card"}
-            onChange={() => setPaymentMethod("card")} /> Pay by card using Stripe Checkout</label>}
+        <div className="booking-payment">
+          {methods.card && <label className="booking-check"><input type="radio" name="payment" checked={paymentMethod === "card"}
+            onChange={() => setPaymentMethod("card")} /> New credit card</label>}
+          {methods.cash && <label className="booking-check"><input type="radio" name="payment" checked={paymentMethod === "cash"}
+            onChange={() => setPaymentMethod("cash")} /> Cash</label>}
         </div>
-        {smsAvailable && <label className="mt-4 flex items-start gap-2"><input className="mt-1" type="checkbox" name="sms" /> Send booking updates by SMS. Include your phone country code above.</label>}
         {config.useTermsDialog ? <BookingTermsDialog url={config.termsUrl} accepted={acceptedTerms}
-          onAccept={() => { setAcceptedTerms(true); setError(""); }} /> : <label className="mt-3 flex items-start gap-2"><input className="mt-1" type="checkbox" name="terms" required />
-          <span>I accept the <a className="underline" href={config.termsUrl} target="_blank" rel="noreferrer">booking terms</a>.</span>
+          onAccept={() => { setAcceptedTerms(true); setError(""); }} /> : <label className="booking-check">
+          <input type="checkbox" name="terms" required /><span>I accept the <a className="underline" href={config.termsUrl} target="_blank" rel="noreferrer">booking terms</a>.</span>
         </label>}
+        <p>{paymentMethod === "cash" ? "Pay in cash at your appointment." : "Complete payment securely through Stripe Checkout."}</p>
+        <Button type="submit" className="booking-submit" disabled={!selectedWindow || !items.length || submitting}>
+          {submitting ? "Booking…" : "Save Booking"}
+        </Button>
+        {error && <p role="alert" className="booking-error">{error}</p>}
       </Section>
     </div>
-    <aside className="rounded-xl border border-edge bg-white p-5 lg:sticky lg:top-6">
-      <h2 className="text-lg font-semibold">Booking summary</h2>
-      <ul className="mt-3 grid gap-2 text-sm">{lines.map((line) => <li key={line.id} className="flex justify-between gap-2">
-        <span>{line.quantity > 1 && line.quantity + " × "}{line.name}</span><span>{formatPrice(line.price * line.quantity)}</span>
-      </li>)}</ul>
-      {tax > 0 && <p className="mt-3 flex justify-between gap-2 text-sm"><span>Tax</span><span>{formatPrice(tax)}</span></p>}
-      {selectedWindow && <p className="mt-3 text-sm">{labelWindow(selectedWindow)}</p>}
-      <p className="mt-4 flex justify-between border-t border-edge pt-3 font-serif text-2xl font-semibold text-forest" aria-live="polite">
-        <span>Total</span><span>{formatPrice(total)}</span>
-      </p>
-      <Button type="submit" className="mt-4 w-full" disabled={!selectedWindow || !items.length || submitting}>
-        {submitting ? "Booking…" : "Book appointment"}
-      </Button>
-      {error && <p role="alert" className="mt-3 text-sm text-red-800">{error}</p>}
+    <aside className="booking-sidebar">
+      <details className="booking-card booking-how"><summary>How it works?</summary>
+        <p>Choose the cleaning service, add your items and select an available appointment. Review the total, then save your booking.</p>
+      </details>
+      <section className="booking-card booking-summary" aria-labelledby="booking-summary-title">
+        <h2 id="booking-summary-title">Booking summary</h2>
+        <dl>{summaryRows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+        <div className="booking-subtotal"><span>Total before tax</span><strong>{formatPrice(subtotal)}</strong></div>
+        {tax > 0 && <div className="booking-amount"><span>Tax</span><strong>{formatPrice(tax)}</strong></div>}
+        <div className="booking-total" aria-live="polite"><span>TOTAL</span><span>{formatPrice(total)}</span></div>
+      </section>
+      <section className="booking-card booking-faq">
+        <h2>Popular questions</h2>
+        {questions.map(([question, answer]) => <details key={question}>
+          <summary><span aria-hidden="true">›</span>{question}</summary><p>{answer}</p>
+        </details>)}
+      </section>
     </aside>
   </form>;
 }
