@@ -1,7 +1,7 @@
 import { paymentMethods } from "@/lib/integrations/payments";
 import { smsEnabled } from "@/lib/integrations/providers";
 import { bookingConfig } from "@/lib/booking/config";
-import { listCatalog } from "@/lib/booking/service";
+import { listCatalog, listItemExtras } from "@/lib/booking/service";
 import { BookingForm } from "./booking-form";
 import { BookingIcon } from "./booking-icons";
 import "./booking.css";
@@ -10,7 +10,11 @@ export async function BookingPage({ embedded = false }: { embedded?: boolean }) 
   const config = bookingConfig();
   const methods = paymentMethods();
   const enabled = config && (methods.cash || methods.card);
-  const catalog = enabled ? await listCatalog().catch(() => []) : [];
+  const [catalog, itemExtras] = enabled
+    ? await Promise.all([listCatalog(), listItemExtras()]).catch(() => [[], []] as const)
+    : [[], []] as const;
+  const publicIds = new Set(catalog.map(({ id }) => id));
+  const extraAssignments = itemExtras.filter(({ itemId, extraId }) => publicIds.has(itemId) && publicIds.has(extraId));
   const ready = ["service", "item"].every((kind) => catalog.some((row) => row.kind === kind));
   return <div className="tidy-booking">
     {!embedded && <header className="booking-header">
@@ -26,7 +30,7 @@ export async function BookingPage({ embedded = false }: { embedded?: boolean }) 
       </div>
       <div className="booking-category"><span>Car Seat and Stroller Cleaning</span></div>
       <div id="book" className="booking-shell">
-        {config && ready ? <BookingForm catalog={catalog} config={config} methods={methods} smsAvailable={smsEnabled()} /> : (
+        {config && ready ? <BookingForm catalog={catalog} extraAssignments={extraAssignments} config={config} methods={methods} smsAvailable={smsEnabled()} /> : (
           <section className="booking-card booking-unavailable">
             <h2 className="text-lg font-semibold">Online booking is currently unavailable</h2>
             <p className="mt-2 text-muted">Please check back later for appointments.</p>

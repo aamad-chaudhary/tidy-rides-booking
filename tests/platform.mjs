@@ -129,6 +129,7 @@ try {
   const [service, frequency, item, employee, admin, stain, odor] = Array.from({ length: 7 }, () => randomUUID());
   await database.query("insert into users (id,email,role) values ($1,$2,'employee'),($3,$4,'admin')", [employee, employeeEmail, admin, adminEmail]);
   await database.query("insert into catalog (id,kind,name,price,max_quantity,repeat_months) values ($1,'service','Pickup',500,1,0),($2,'frequency','Every 3 months',0,1,3),($3,'item','Stroller',7000,2,0),($4,'extra','Stain Treatment',1000,1,0),($5,'extra','Odor Removal',1500,1,0)", [service, frequency, item, stain, odor]);
+  await database.query("insert into catalog_item_extras (item_id,extra_id) values ($1,$2),($1,$3)", [item, stain, odor]);
   await database.query("insert into service_areas (zip) values ('92626')");
   const day = (days) => new Date(Date.now() + days * 86400000).toISOString();
   const windows = Array.from({ length: 4 }, () => randomUUID());
@@ -263,6 +264,28 @@ try {
   };
   await details(await book({ ...card, extras: [stain] }), 422);
   await details(await book({ ...card, items: [{ id: item, quantity: 1, unitExtras: [[stain, stain]] }] }), 422);
+  await operate(outsider.context, { action: "item-extras", itemId: item, extraIds: [stain] }, 403);
+  await operate(operator.context, { action: "item-extras", itemId: item, extraIds: [service] }, 422);
+  await operator.page.goto(base + "/admin", { waitUntil: "networkidle" });
+  await operator.page.getByText("Stroller · item", { exact: true }).click();
+  const extrasSettings = operator.page.getByRole("group", { name: "Available extras for Stroller" });
+  await extrasSettings.getByLabel("Odor Removal").uncheck();
+  await operator.page.getByRole("button", { name: "Save available extras" }).click();
+  await operator.page.getByRole("status").getByText("Saved.", { exact: true }).waitFor();
+  const storefront = await browser.newPage();
+  const openItem = async () => {
+    await storefront.goto(base + "/book", { waitUntil: "networkidle" });
+    await storefront.getByRole("button", { name: "Add one Stroller" }).click();
+  };
+  await openItem();
+  await storefront.getByRole("checkbox", { name: /Stain Treatment/ }).waitFor();
+  assert.equal(await storefront.getByRole("checkbox", { name: /Odor Removal/ }).count(), 0);
+  await details(await book({ ...card, items: [{ id: item, quantity: 1, unitExtras: [[odor]] }] }), 422);
+  await operate(operator.context, { action: "item-extras", itemId: item, extraIds: [] });
+  await openItem();
+  assert.equal(await storefront.getByText("Extras for your items").count(), 0);
+  await storefront.close();
+  console.log("Passed admin extras assignment, booking visibility, and rejection of unassigned extras.");
   await details(await book({ ...card, expectedTotal: 7400 }), 409);
   const parallel = await Promise.all([book(card), book({ ...card, requestId: randomUUID() })]);
   assert.deepEqual(parallel.map((response) => response.status).sort(), [201, 409]);

@@ -6,7 +6,7 @@ import { allUsZipsEnabled, nationwideWindowZip } from "@/lib/booking/coverage";
 import { currentUser } from "@/lib/auth/session";
 import { getDb } from "@/lib/db";
 import { changes, shifts } from "@/lib/db/operations";
-import { appointmentWindows, bookings, catalog, serviceAreas, users } from "@/lib/db/schema";
+import { appointmentWindows, bookings, catalog, catalogItemExtras, serviceAreas, users } from "@/lib/db/schema";
 import { portalBookings } from "@/lib/portal/operations";
 import { BookingCard, ProgressForm } from "@/components/portal/booking";
 import { OperationForm } from "@/components/portal/form";
@@ -45,7 +45,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
   if (user.role !== "admin") redirect("/" + user.role);
   const page = pageNumber((await searchParams).page);
   const db = getDb();
-  const [entries, areas, windows, staff, schedule, jobs, pending] = await Promise.all([
+  const [entries, areas, windows, staff, schedule, jobs, pending, itemExtras] = await Promise.all([
     db.select().from(catalog).orderBy(asc(catalog.kind), asc(catalog.sortOrder), asc(catalog.name)),
     db.select().from(serviceAreas).orderBy(asc(serviceAreas.zip)),
     db.select({ window: appointmentWindows, name: catalog.name }).from(appointmentWindows)
@@ -57,7 +57,9 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
     portalBookings(user, 21, (page - 1) * 20),
     db.select({ change: changes, booking: bookings }).from(changes).innerJoin(bookings, eq(changes.bookingId, bookings.id))
       .where(eq(changes.status, "pending")).orderBy(asc(changes.createdAt)).limit(50),
+    db.select().from(catalogItemExtras),
   ]);
+  const extras = entries.filter((entry) => entry.kind === "extra");
   const activeServices = entries.filter((entry) => entry.active && entry.kind === "service");
   const nationwide = allUsZipsEnabled();
   const staffed = staffCapacityEnabled();
@@ -193,6 +195,19 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ p
         {entries.map((entry) => <details className="rounded-lg border border-edge p-3" key={entry.id}>
           <summary className="mb-2 cursor-pointer font-medium">{entry.name} · {entry.kind}{!entry.active && " · Inactive"}</summary>
           <CatalogEditor entry={entry} />
+          {entry.kind === "item" && <div className="mt-4 border-t border-edge pt-4">
+            {extras.length ? <OperationForm operation="item-extras" label="Save available extras">
+              <input type="hidden" name="itemId" value={entry.id} />
+              <fieldset className="grid gap-2">
+                <legend className="mb-2 font-semibold">Available extras for {entry.name}</legend>
+                {extras.map((extra) => <label key={extra.id} className="flex min-h-9 items-center gap-2 text-sm">
+                  <input type="checkbox" name="extraIds" value={extra.id}
+                    defaultChecked={itemExtras.some((link) => link.itemId === entry.id && link.extraId === extra.id)} />
+                  {extra.name}{!extra.active && " (hidden from booking)"}
+                </label>)}
+              </fieldset>
+            </OperationForm> : <p className="text-sm text-muted">Add an Extra to the catalog to assign it to this item.</p>}
+          </div>}
         </details>)}
       </div>
     </Panel>

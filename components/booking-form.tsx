@@ -8,7 +8,7 @@ import { BookingCalendar } from "./booking-calendar";
 import { BookingIcon } from "./booking-icons";
 import { Button } from "./ui/button";
 
-type Catalog = (typeof catalogTable.$inferSelect)[];
+type Catalog = readonly (typeof catalogTable.$inferSelect)[];
 type Window = { id: string; startsAt: string; endsAt: string };
 const itemIcons: Record<string, string> = {
   "Infant Car Seat": "seat", "Convertible Car Seat": "seat", "Booster Seat": "seat",
@@ -26,8 +26,9 @@ const questions = [
   ["Can I reschedule my booking online?", "You can request a change before your appointment starts. A new time is subject to availability."],
 ];
 
-export function BookingForm({ catalog, config, methods, smsAvailable }: {
+export function BookingForm({ catalog, extraAssignments, config, methods, smsAvailable }: {
   catalog: Catalog;
+  extraAssignments: { itemId: string; extraId: string }[];
   methods: { cash: boolean; card: boolean };
   smsAvailable: boolean;
   config: { currency: string; scale: number; timeZone: string; termsUrl: string; useTermsDialog: boolean; taxBasisPoints: number };
@@ -35,6 +36,7 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
   const service = catalog.find((row) => row.kind === "service")!;
   const serviceId = service.id;
   const extras = catalog.filter((row) => row.kind === "extra");
+  const extrasForItem = (itemId: string) => extras.filter((extra) => extraAssignments.some((link) => link.itemId === itemId && link.extraId === extra.id));
   const catalogById = new Map(catalog.map((row) => [row.id, row]));
   const [zip, setZip] = useState("");
   const [windows, setWindows] = useState<Window[]>([]);
@@ -209,14 +211,14 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
             </div>
           </article>;
         })}</div>
-        {extras.length > 0 && items.length > 0 && <div className="booking-item-extras">
+        {items.some((item) => extrasForItem(item.id).length) && <div className="booking-item-extras">
           <h3>Extras for your items <span>Optional</span></h3>
-          {items.flatMap((item) => item.unitExtras.map((selected, index) => {
+          {items.filter((item) => extrasForItem(item.id).length).flatMap((item) => item.unitExtras.map((selected, index) => {
             const label = item.name + (item.quantity > 1 ? " " + (index + 1) : "");
             return <fieldset className="booking-extra-group" key={item.id + ":" + index}>
               <legend>{label}</legend>
               <div className="booking-extra-options">
-                {extras.map((extra) => <label key={extra.id} className="booking-extra-option">
+                {extrasForItem(item.id).map((extra) => <label key={extra.id} className="booking-extra-option">
                   <input type="checkbox" checked={selected.includes(extra.id)} onChange={() => setItemUnits((current) => ({
                     ...current,
                     [item.id]: current[item.id].map((ids, unit) => unit !== index ? ids

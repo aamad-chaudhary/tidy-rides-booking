@@ -50,6 +50,13 @@
       "when": 1796264979731,
       "tag": "0006_furry_thor_girl",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796266599697,
+      "tag": "0007_volatile_sugar_man",
+      "breakpoints": true
     }
   ]
 }

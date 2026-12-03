@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, char, check, index, integer, jsonb, pgEnum, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { boolean, char, check, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid } from "drizzle-orm/pg-core";
 
 export const catalogKind = pgEnum("catalog_kind", ["service", "frequency", "item", "extra"]);
 export const role = pgEnum("role", ["admin", "employee", "customer"]);
@@ -30,6 +30,14 @@ export const catalog = pgTable("catalog", {
   check("catalog_price_nonnegative", sql`${table.price} >= 0`),
   check("catalog_repeat_months", sql`${table.repeatMonths} between 0 and 120 and (${table.kind} = 'frequency' or ${table.repeatMonths} = 0)`),
   check("catalog_quantity_positive", sql`${table.maxQuantity} > 0`),
+]);
+
+export const catalogItemExtras = pgTable("catalog_item_extras", {
+  itemId: uuid("item_id").notNull().references(() => catalog.id, { onDelete: "cascade" }),
+  extraId: uuid("extra_id").notNull().references(() => catalog.id, { onDelete: "cascade" }),
+}, (table) => [
+  primaryKey({ columns: [table.itemId, table.extraId] }),
+  index("catalog_item_extras_by_extra").on(table.extraId),
 ]);
 
 export const serviceAreas = pgTable("service_areas", {

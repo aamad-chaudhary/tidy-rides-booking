@@ -1,9 +1,9 @@
-import { and, asc, count, desc, eq, gt, gte, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { hashPassword } from "@/lib/auth/admin-password";
 import { loginLinks, sessions } from "@/lib/auth/schema";
 import { getDb } from "@/lib/db";
-import { appointmentWindows, bookings, catalog, serviceAreas, users } from "@/lib/db/schema";
+import { appointmentWindows, bookings, catalog, catalogItemExtras, serviceAreas, users } from "@/lib/db/schema";
 import { changes, shifts } from "@/lib/db/operations";
 import { queueNotification } from "@/lib/integrations/notifications";
 import { stripeClient } from "@/lib/integrations/payments";
@@ -27,6 +27,7 @@ const schemas = z.discriminatedUnion("action", [
   z.object({ action: z.literal("catalog"), id: uuid.or(z.literal("")).optional(),
     kind: z.enum(["service", "frequency", "item", "extra"]), name: z.string().trim().min(1).max(120),
     price: z.coerce.number().int().min(0).max(2147483647), maxQuantity: quantity, repeatMonths: z.coerce.number().int().min(0).max(120).default(0), sortOrder: z.coerce.number().int().min(0).max(2147483647), active: z.boolean() }),
+  z.object({ action: z.literal("item-extras"), itemId: uuid, extraIds: z.array(uuid).max(250) }),
   z.object({ action: z.literal("area"), zip, active: z.boolean() }),
   z.object({ action: z.literal("window"), zip: zip.or(z.literal(nationwideWindowZip)), serviceId: uuid, capacity: quantity, ...range }),
   z.object({ action: z.literal("window-settings"), id: uuid, capacity: quantity, active: z.boolean() }),
@@ -48,7 +49,7 @@ export class PortalError extends Error {
 }
 
 type User = typeof users.$inferSelect;
-const adminActions = new Set(["catalog", "area", "window", "window-settings", "employee", "employee-password", "employee-state", "shift", "remove-shift", "assign", "cash-received", "cancel", "refund", "decision"]);
+const adminActions = new Set(["catalog", "item-extras", "area", "window", "window-settings", "employee", "employee-password", "employee-state", "shift", "remove-shift", "assign", "cash-received", "cancel", "refund", "decision"]);
 
 function ownedBy(user: User) {
   return or(eq(bookings.customerId, user.id), user.emailVerifiedAt
@@ -88,6 +89,22 @@ export async function applyOperation(user: User, raw: unknown) {
           const [updated] = await db.update(catalog).set(values).where(and(eq(catalog.id, id), eq(catalog.kind, values.kind))).returning();
           if (!updated) throw new PortalError("Catalog entry was not found or its type changed.");
         } else await db.insert(catalog).values(values);
+        break;
+      }
+      case "item-extras": {
+        const [item] = await db.select({ id: catalog.id }).from(catalog).where(and(
+          eq(catalog.id, input.itemId), eq(catalog.kind, "item"),
+        )).for("update");
+        if (!item) throw new PortalError("Item was not found.", 404);
+        const extraIds = [...new Set(input.extraIds)];
+        if (extraIds.length) {
+          const extras = await db.select({ id: catalog.id }).from(catalog).where(and(
+            eq(catalog.kind, "extra"), inArray(catalog.id, extraIds),
+          ));
+          if (extras.length !== extraIds.length) throw new PortalError("Choose valid catalog extras.", 422);
+        }
+        await db.delete(catalogItemExtras).where(eq(catalogItemExtras.itemId, item.id));
+        if (extraIds.length) await db.insert(catalogItemExtras).values(extraIds.map((extraId) => ({ itemId: item.id, extraId })));
         break;
       }
       case "area":

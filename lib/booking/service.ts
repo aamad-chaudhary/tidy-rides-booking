@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { and, asc, count, eq, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@/lib/db";
-import { appointmentWindows, bookings, catalog, serviceAreas, users, type BookingLine } from "@/lib/db/schema";
+import { appointmentWindows, bookings, catalog, catalogItemExtras, serviceAreas, users, type BookingLine } from "@/lib/db/schema";
 import { allUsZipsEnabled, customerZip, nationwideWindowZip } from "./coverage";
 import { availableStaff, staffCapacityEnabled, staffForWindow } from "./staffing";
 import { taxFor } from "./price";
@@ -43,6 +43,10 @@ export class BookingError extends Error {
 export function listCatalog() {
   return getDb().select().from(catalog).where(eq(catalog.active, true))
     .orderBy(asc(catalog.sortOrder), asc(catalog.name));
+}
+
+export function listItemExtras() {
+  return getDb().select().from(catalogItemExtras);
 }
 
 export async function listWindows({ zip, serviceId }: z.infer<typeof coverageQuery>) {
@@ -141,12 +145,19 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
       }
       return { id, name: row.name, quantity, unitPrice: row.price };
     });
+    const itemExtraLinks = extraIds.length ? await tx.select().from(catalogItemExtras).where(and(
+      inArray(catalogItemExtras.itemId, input.items.map((item) => item.id)),
+      inArray(catalogItemExtras.extraId, [...new Set(extraIds)]),
+    )) : [];
+    const assignedExtras = new Set(itemExtraLinks.map(({ itemId, extraId }) => itemId + ":" + extraId));
     for (const item of input.items) {
       const parent = catalogById.get(item.id)!;
       for (const [index, extras] of (item.unitExtras ?? []).entries()) {
         for (const id of extras) {
           const extra = catalogById.get(id);
-          if (!extra || extra.kind !== "extra") throw new BookingError("An extra is no longer available.", 422);
+          if (!extra || extra.kind !== "extra" || !assignedExtras.has(item.id + ":" + id)) {
+            throw new BookingError("An extra is no longer available for that item. Reload the form to check available extras.", 422);
+          }
           lines.push({
             id, name: extra.name, quantity: 1, unitPrice: extra.price,
             attachedTo: { itemId: item.id, itemName: parent.name, unit: index + 1 },
