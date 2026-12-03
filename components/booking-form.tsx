@@ -14,10 +14,6 @@ const itemIcons: Record<string, string> = {
   "Infant Car Seat": "seat", "Convertible Car Seat": "seat", "Booster Seat": "seat",
   "Stroller": "stroller", "Car Seat Base": "base", "Travel System": "stroller",
 };
-const extraIcons: Record<string, string> = {
-  "Stain Treatment": "drop", "Odor Removal": "wind", "Fabric Protection": "shield",
-};
-
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return <section className="booking-section"><h2>{title}</h2>{children}</section>;
 }
@@ -27,7 +23,7 @@ const questions = [
   ["How long does cleaning take?", "We’ll confirm the return timing for your order after pickup."],
   ["What products do you use?", "If you have a product sensitivity or specific care instructions, add them to your booking notes."],
   ["Which areas do you serve?", "Enter your ZIP code and check availability to see appointment windows in your area."],
-  ["Can I reschedule my booking online?", "Sign in to request a change before your appointment starts. A new time is subject to availability."],
+  ["Can I reschedule my booking online?", "You can request a change before your appointment starts. A new time is subject to availability."],
 ];
 
 export function BookingForm({ catalog, config, methods, smsAvailable }: {
@@ -36,19 +32,19 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
   smsAvailable: boolean;
   config: { currency: string; scale: number; timeZone: string; termsUrl: string; useTermsDialog: boolean; taxBasisPoints: number };
 }) {
-  const services = catalog.filter((row) => row.kind === "service");
-  const frequencies = catalog.filter((row) => row.kind === "frequency");
-  const [serviceId, setService] = useState(services[0].id);
-  const [frequencyId, setFrequency] = useState(frequencies[0].id);
+  const service = catalog.find((row) => row.kind === "service")!;
+  const serviceId = service.id;
+  const extras = catalog.filter((row) => row.kind === "extra");
+  const catalogById = new Map(catalog.map((row) => [row.id, row]));
   const [zip, setZip] = useState("");
   const [windows, setWindows] = useState<Window[]>([]);
   const [day, setDay] = useState("");
   const [windowId, setWindow] = useState("");
   const [availability, setAvailability] = useState("");
+  const [covered, setCovered] = useState(false);
   const [checkedKey, setCheckedKey] = useState("");
   const [checking, setChecking] = useState(false);
-  const [quantities, setQuantities] = useState<Record<string, number>>({});
-  const [extras, setExtras] = useState<string[]>([]);
+  const [itemUnits, setItemUnits] = useState<Record<string, string[][]>>({});
   const [requestId, setRequestId] = useState<string>();
   const [reference, setReference] = useState<string>();
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "card">(methods.cash ? "cash" : "card");
@@ -62,17 +58,16 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
   const dateKey = (window: Window) => dayFormatter.format(new Date(window.startsAt));
   const availableDays = [...new Set(visibleWindows.map(dateKey))];
   const selectedWindow = visibleWindows.find((window) => window.id === windowId);
-  const items = Object.entries(quantities).filter(([, quantity]) => quantity > 0)
-    .map(([id, quantity]) => ({ id, quantity }));
-  const lines = catalog.flatMap((row) => {
-    const quantity = row.id === serviceId || row.id === frequencyId || extras.includes(row.id)
-      ? 1 : quantities[row.id] ?? 0;
-    return quantity > 0 ? [{ ...row, quantity }] : [];
-  });
-  const subtotal = lines.reduce((sum, row) => sum + row.price * row.quantity, 0);
+  const items = catalog.filter((row) => row.kind === "item" && itemUnits[row.id]?.length)
+    .map((row) => ({ id: row.id, name: row.name, price: row.price, quantity: itemUnits[row.id].length, unitExtras: itemUnits[row.id] }));
+  const attachedExtras = items.flatMap((item) => item.unitExtras.flatMap((ids, index) => ids.map((id) => ({
+    extra: catalogById.get(id)!,
+    item: item.name + (item.quantity > 1 ? " " + (index + 1) : ""),
+  }))));
+  const subtotal = service.price + items.reduce((sum, item) => sum + item.price * item.quantity, 0)
+    + attachedExtras.reduce((sum, { extra }) => sum + extra.price, 0);
   const tax = taxFor(subtotal, config.taxBasisPoints);
   const total = subtotal + tax;
-  const frequency = frequencies.find((row) => row.id === frequencyId);
   const money = new Intl.NumberFormat("en", { style: "currency", currency: config.currency });
   const formatPrice = (value: number) => money.format(value / config.scale);
   const date = new Intl.DateTimeFormat("en", {
@@ -90,6 +85,7 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
     setDay("");
     setWindow("");
     setAvailability("");
+    setCovered(false);
     try {
       const params = new URLSearchParams({ zip, serviceId });
       const response = await fetch("/api/availability?" + params.toString());
@@ -97,6 +93,7 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
       if (!response.ok) throw new Error(result.error);
       setCheckedKey(selectionKey);
       setWindows(result.windows);
+      setCovered(result.covered);
       setAvailability(result.covered
         ? result.windows.length ? "Choose an available appointment below." : "No appointments are currently available."
         : "This ZIP is outside the service area.");
@@ -125,7 +122,8 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          requestId: id, paymentMethod, zip, serviceId, windowId, frequencyId, items, extras, expectedTotal: total,
+          requestId: id, paymentMethod, zip, serviceId, windowId, expectedTotal: total,
+          items: items.map(({ id, quantity, unitExtras }) => ({ id, quantity, unitExtras })),
           name: [fields.get("firstName"), fields.get("lastName")].map((value) => String(value ?? "").trim()).filter(Boolean).join(" "),
           email: fields.get("email"), phone: fields.get("phone"), address: fields.get("address"),
           secondaryEmail: fields.get("secondaryEmail") || undefined, secondaryPhone: fields.get("secondaryPhone") || undefined,
@@ -159,17 +157,15 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
     <h2 className="text-xl font-semibold">Your booking is confirmed</h2>
     <p className="mt-2">{selectedWindow && labelWindow(selectedWindow)}</p>
     <p>Booking reference <strong className="break-all">{reference}</strong></p>
-    <p>{paymentMethod === "cash" ? "Amount due in cash" : "Total paid"} <strong>{formatPrice(total)}</strong></p>
+    <p>{paymentMethod === "cash" ? "Cash due on pickup" : "Total paid"} <strong>{formatPrice(total)}</strong></p>
   </section>;
 
   const resetDate = () => { setDay(""); setWindow(""); };
-  const selectedService = services.find((row) => row.id === serviceId);
   const summaryRows = [
     ["Industry", "Car Seat and Stroller Cleaning"],
-    ["Service", selectedService?.name ?? "Not selected"],
-    ["Frequency", frequency?.name ?? "Not selected"],
-    ["Items", lines.filter((line) => line.kind === "item").map((line) => line.quantity + " × " + line.name).join(", ") || "None selected"],
-    ["Extras", lines.filter((line) => line.kind === "extra").map((line) => line.name).join(", ") || "None"],
+    ["Service", service.name],
+    ["Items", items.map((item) => item.quantity + " × " + item.name).join(", ") || "None selected"],
+    ["Extras", attachedExtras.map(({ extra, item }) => extra.name + " (" + item + ")").join(", ") || "None"],
     ["Pickup", selectedWindow ? labelWindow(selectedWindow) : "Not selected"],
   ];
 
@@ -187,52 +183,55 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
             </Button>
           </div>
         </div>
-      </Section>
-      <Section title="Service option">
-        <p>We pick up your items, clean them and return them fresh and ready to go.</p>
-        <div className="booking-choices" role="group" aria-label="Service option">
-          {services.map((row) => <button key={row.id} type="button" className="booking-choice" aria-pressed={row.id === serviceId}
-            onClick={() => { if (row.id !== serviceId) { setService(row.id); resetDate(); } }}>{row.name}</button>)}
+        <div role="status" aria-live="polite">
+          {selectionKey === checkedKey && (covered
+            ? <p className="booking-zip-success"><BookingIcon kind="check" size={22} />Congrats! We are operating in your Area</p>
+            : <p className="booking-error">{availability}</p>)}
         </div>
-      </Section>
-      <Section title="Frequency">
-        <div className="booking-choices" role="group" aria-label="Frequency">
-          {frequencies.map((row) => <button key={row.id} type="button" className="booking-choice" aria-pressed={row.id === frequencyId}
-            onClick={() => setFrequency(row.id)}>{row.name}</button>)}
-        </div>
-        {Boolean(frequency?.repeatMonths) && <p>We’ll remind you to book again. Each appointment is booked and paid separately.</p>}
       </Section>
       <Section title="Select your items">
         <p>Choose the items you would like cleaned. You can add more than one.</p>
         <div className="booking-tiles">{catalog.filter((row) => row.kind === "item").map((row) => {
-          const quantity = quantities[row.id] ?? 0;
+          const quantity = itemUnits[row.id]?.length ?? 0;
           return <article className="booking-tile" key={row.id} data-selected={quantity > 0}>
             <div className="booking-tile-icon"><BookingIcon kind={itemIcons[row.name] ?? "seat"} /></div>
             <strong>{row.name}</strong>
             <span className="booking-item-price">{formatPrice(row.price).replace(/\.00$/, "")} each</span>
             <div className="booking-stepper">
               <button type="button" aria-label={"Remove one " + row.name} disabled={!quantity}
-                onClick={() => setQuantities((current) => ({ ...current, [row.id]: Math.max(0, (current[row.id] ?? 0) - 1) }))}>−</button>
+                onClick={() => setItemUnits((current) => ({ ...current, [row.id]: (current[row.id] ?? []).slice(0, -1) }))}>−</button>
               <output aria-label={row.name + " quantity"}>{quantity}</output>
               <button type="button" aria-label={"Add one " + row.name} disabled={quantity >= row.maxQuantity}
-                onClick={() => setQuantities((current) => ({ ...current, [row.id]: Math.min(row.maxQuantity, (current[row.id] ?? 0) + 1) }))}>+</button>
+                onClick={() => setItemUnits((current) => {
+                  const units = current[row.id] ?? [];
+                  return units.length >= row.maxQuantity ? current : { ...current, [row.id]: [...units, []] };
+                })}>+</button>
             </div>
           </article>;
         })}</div>
+        {extras.length > 0 && items.length > 0 && <div className="booking-item-extras">
+          <h3>Extras for your items <span>Optional</span></h3>
+          {items.flatMap((item) => item.unitExtras.map((selected, index) => {
+            const label = item.name + (item.quantity > 1 ? " " + (index + 1) : "");
+            return <fieldset className="booking-extra-group" key={item.id + ":" + index}>
+              <legend>{label}</legend>
+              <div className="booking-extra-options">
+                {extras.map((extra) => <label key={extra.id} className="booking-extra-option">
+                  <input type="checkbox" checked={selected.includes(extra.id)} onChange={() => setItemUnits((current) => ({
+                    ...current,
+                    [item.id]: current[item.id].map((ids, unit) => unit !== index ? ids
+                      : ids.includes(extra.id) ? ids.filter((id) => id !== extra.id) : [...ids, extra.id]),
+                  }))} />
+                  <span>{extra.name}</span><span>+{formatPrice(extra.price)}</span>
+                </label>)}
+              </div>
+            </fieldset>;
+          }))}
+        </div>}
       </Section>
-      {catalog.some((row) => row.kind === "extra") && <Section title="Select extras">
-        <p>Optional treatments for tougher jobs.</p>
-        <div className="booking-tiles">{catalog.filter((row) => row.kind === "extra").map((row) => (
-          <button type="button" className="booking-tile booking-extra" key={row.id} aria-pressed={extras.includes(row.id)}
-            onClick={() => setExtras((current) => current.includes(row.id) ? current.filter((id) => id !== row.id) : [...current, row.id])}>
-            <span className="booking-tile-icon"><BookingIcon kind={extraIcons[row.name] ?? "shield"} size={40} /></span>
-            <strong>{row.name} · {formatPrice(row.price).replace(/\.00$/, "")}</strong>
-          </button>
-        ))}</div>
-      </Section>}
       <Section title="Pickup date and time">
         <p>We will confirm your return date after pickup.</p>
-        <p role="status">{checking ? "Checking appointment availability…" : selectionKey === checkedKey ? availability : "Check availability with your ZIP code to see dates."}</p>
+        <p role="status">{checking ? "Checking appointment availability…" : selectionKey === checkedKey && covered ? availability : "Check availability with your ZIP code to see dates."}</p>
         <BookingCalendar key={selectionKey} days={availableDays} value={day} onChange={(value) => { setDay(value); setWindow(""); }} />
         {day && <div className="booking-date-times">
           <p>Select time</p>
@@ -274,13 +273,13 @@ export function BookingForm({ catalog, config, methods, smsAvailable }: {
           {methods.card && <label className="booking-check"><input type="radio" name="payment" checked={paymentMethod === "card"}
             onChange={() => setPaymentMethod("card")} /> New credit card</label>}
           {methods.cash && <label className="booking-check"><input type="radio" name="payment" checked={paymentMethod === "cash"}
-            onChange={() => setPaymentMethod("cash")} /> Cash</label>}
+            onChange={() => setPaymentMethod("cash")} /> Cash on Pickup</label>}
         </div>
         {config.useTermsDialog ? <BookingTermsDialog url={config.termsUrl} accepted={acceptedTerms}
           onAccept={() => { setAcceptedTerms(true); setError(""); }} /> : <label className="booking-check">
           <input type="checkbox" name="terms" required /><span>I accept the <a className="underline" href={config.termsUrl} target="_blank" rel="noreferrer">booking terms</a>.</span>
         </label>}
-        <p>{paymentMethod === "cash" ? "Pay in cash at your appointment." : "Complete payment securely through Stripe Checkout."}</p>
+        <p>{paymentMethod === "cash" ? "Pay in cash when we pick up your items." : "Complete payment securely through Stripe Checkout."}</p>
         <Button type="submit" className="booking-submit" disabled={!selectedWindow || !items.length || submitting}>
           {submitting ? "Booking…" : "Save Booking"}
         </Button>

@@ -14,7 +14,10 @@ export function BookingCard({ booking, window, showContact, showPayment, childre
     </div>
     <p className="text-sm text-muted">Reference <span className="break-all">{booking.id}</span></p>
     <ul className="grid gap-1 text-sm">
-      {booking.lines.map((line) => <li key={line.id}>{line.quantity > 1 && line.quantity + " × "}{line.name}</li>)}
+      {booking.lines.map((line) => <li key={line.attachedTo ? line.attachedTo.itemId + ":" + line.attachedTo.unit + ":" + line.id : line.id}>
+        {line.quantity > 1 && line.quantity + " × "}{line.name}
+        {line.attachedTo && <span className="text-muted"> · {line.attachedTo.itemName} {line.attachedTo.unit}</span>}
+      </li>)}
     </ul>
     {showContact && <div className="grid gap-1 text-sm">
       <p>{booking.name} · {booking.phone}</p><p>{booking.address}{booking.additionalContact?.apartment && ", " + booking.additionalContact.apartment}, {booking.serviceZip ?? window.zip}</p>

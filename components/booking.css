@@ -19,7 +19,7 @@
 .tidy-booking :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .tidy-booking button:not(:disabled), .tidy-booking summary { cursor: pointer; }
 .booking-header { background: var(--color-ink); color: var(--color-cream); }
-.booking-nav-frame, .booking-footer-frame {
+.booking-nav-frame {
   width: 100%; max-width: 1200px; margin-inline: auto; padding-inline: 24px;
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 24px;
 }
@@ -28,9 +28,6 @@
 .booking-header nav { display: flex; flex-wrap: wrap; gap: 4px 8px; font-weight: 500; }
 .booking-nav-frame nav a { padding: 21px 12px 18px; border-bottom: 3px solid transparent; }
 .booking-nav-frame nav a:hover, .booking-nav-frame nav .booking-nav-current { border-bottom-color: var(--color-cream); }
-.booking-footer-frame { flex-direction: column; align-items: flex-start; padding-block: 40px; gap: 14px; }
-.booking-footer-frame nav { gap: 8px 20px; }
-.booking-footer-frame a:hover { text-decoration: underline; }
 .booking-intro { display: grid; max-width: 760px; margin-inline: auto; padding: 56px 24px 40px; gap: 14px; text-align: center; }
 .booking-intro h1 { font: 600 46px/1.1 var(--booking-serif); letter-spacing: -.02em; text-wrap: balance; }
 .booking-intro p { font-size: 17px; color: var(--color-muted); }
@@ -55,6 +52,12 @@
 .booking-zip > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .booking-zip input { max-width: 235px; flex: 1 1 144px; }
 .booking-zip button { min-height: 48px; padding-inline: 14px; font-size: 13px; }
+.booking-section .booking-zip-success {
+  display: flex; align-items: center; gap: 9px; width: fit-content; max-width: 100%;
+  padding: 9px 12px; border: 1px solid #c4ddcd; border-radius: 8px;
+  background: #eaf5ee; color: #21543e; font-weight: 600;
+}
+.booking-zip-success svg { flex: none; }
 .booking-choices { display: flex; flex-wrap: wrap; gap: 10px; }
 .booking-choice { min-height: 44px; padding: 0 20px; border: 2px solid var(--booking-pill); border-radius: 8px; background: var(--booking-pill); font-weight: 600; }
 .booking-choice:hover { border-color: var(--booking-field); }
@@ -70,9 +73,19 @@
 .booking-stepper button:disabled { color: var(--color-muted); }
 .booking-stepper button:not(:disabled):hover { background: var(--booking-pill); }
 .booking-stepper output { min-width: 20px; text-align: center; font-size: 16px; font-weight: 600; }
-.booking-extra { text-align: center; }
-.booking-extra .booking-tile-icon { height: 72px; }
-.booking-extra[aria-pressed="true"] .booking-tile-icon { background: var(--color-ink); color: var(--color-cream); }
+.booking-item-extras { display: grid; gap: 10px; padding-top: 5px; }
+.booking-item-extras h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; font-size: 15px; font-weight: 600; }
+.booking-item-extras h3 span { color: var(--color-muted); font-size: 12px; font-weight: 500; }
+.booking-extra-group { min-width: 0; padding: 5px 12px 12px; border: 1px solid var(--color-edge); border-radius: 10px; }
+.booking-extra-group legend { padding-inline: 5px; font-weight: 600; }
+.booking-extra-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.booking-section .booking-extra-option {
+  display: flex; flex: 1 1 180px; align-items: center; gap: 8px; min-height: 44px;
+  padding: 6px 9px; border: 1px solid var(--color-edge); border-radius: 8px; cursor: pointer;
+}
+.booking-extra-option:has(input:checked) { background: #eaf5ee; border-color: #8db69b; }
+.booking-extra-option span:last-child { margin-inline-start: auto; color: var(--color-muted); white-space: nowrap; }
+.booking-extra-option input { width: 17px; height: 17px; flex: none; accent-color: var(--color-forest); }
 .booking-date { position: relative; display: grid; gap: 6px; max-width: 320px; }
 .booking-date-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; }
 .booking-date-trigger:disabled { color: var(--color-muted); }
@@ -121,7 +134,7 @@
 .booking-faq summary span { font-size: 21px; line-height: 1; }
 .booking-faq details[open] p { padding: 0 0 12px 17px; }
 @media (max-width: 650px) {
-  .booking-nav-frame, .booking-footer-frame { padding-inline: 16px; }
+  .booking-nav-frame { padding-inline: 16px; }
   .booking-brand { padding-block: 12px; }
   .booking-nav-frame nav a { padding: 10px 8px; }
   .booking-intro { padding: 36px 16px 30px; }

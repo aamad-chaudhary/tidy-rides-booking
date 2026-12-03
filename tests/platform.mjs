@@ -126,9 +126,9 @@ try {
   pool = new pg.Pool({ connectionString });
   await migrate(drizzle(pool), { migrationsFolder: "./drizzle" });
 
-  const [service, frequency, item, employee, admin] = Array.from({ length: 5 }, () => randomUUID());
+  const [service, frequency, item, employee, admin, stain, odor] = Array.from({ length: 7 }, () => randomUUID());
   await database.query("insert into users (id,email,role) values ($1,$2,'employee'),($3,$4,'admin')", [employee, employeeEmail, admin, adminEmail]);
-  await database.query("insert into catalog (id,kind,name,price,max_quantity,repeat_months) values ($1,'service','Pickup',500,1,0),($2,'frequency','Every 3 months',0,1,3),($3,'item','Stroller',7000,2,0)", [service, frequency, item]);
+  await database.query("insert into catalog (id,kind,name,price,max_quantity,repeat_months) values ($1,'service','Pickup',500,1,0),($2,'frequency','Every 3 months',0,1,3),($3,'item','Stroller',7000,2,0),($4,'extra','Stain Treatment',1000,1,0),($5,'extra','Odor Removal',1500,1,0)", [service, frequency, item, stain, odor]);
   await database.query("insert into service_areas (zip) values ('92626')");
   const day = (days) => new Date(Date.now() + days * 86400000).toISOString();
   const windows = Array.from({ length: 4 }, () => randomUUID());
@@ -169,8 +169,23 @@ try {
   await mobile.goto(base + "/book");
   assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await mobile.getByLabel("ZIP code").fill("92626");
-  await mobile.getByRole("button", { name: "Add one Stroller" }).click();
+  assert.equal(await mobile.getByText("Extras for your items").count(), 0);
+  const addStroller = mobile.getByRole("button", { name: "Add one Stroller" });
+  const removeStroller = mobile.getByRole("button", { name: "Remove one Stroller" });
+  await addStroller.click();
+  await addStroller.click();
+  const firstStroller = mobile.getByRole("group", { name: "Stroller 1", exact: true });
+  const secondStroller = mobile.getByRole("group", { name: "Stroller 2", exact: true });
+  await firstStroller.getByLabel("Stain Treatment", { exact: false }).check();
+  await firstStroller.getByLabel("Odor Removal", { exact: false }).check();
+  await secondStroller.getByLabel("Stain Treatment", { exact: false }).check();
+  await removeStroller.click();
+  assert.equal(await secondStroller.count(), 0);
+  await addStroller.click();
+  assert.equal(await secondStroller.getByLabel("Stain Treatment", { exact: false }).isChecked(), false);
+  await secondStroller.getByLabel("Stain Treatment", { exact: false }).check();
   await mobile.getByRole("button", { name: "Check availability" }).click();
+  await mobile.getByText("Congrats! We are operating in your Area").waitFor();
   await mobile.getByText("Choose an available appointment below.").waitFor();
   await mobile.getByRole("button", { name: /Select date/ }).click();
   await mobile.getByRole("group", { name: "Choose a date" }).locator("button[aria-pressed]:enabled").first().click();
@@ -195,9 +210,11 @@ try {
   assert.equal(mobile.url(), base + "/book");
   await mobile.getByRole("button", { name: "Save Booking" }).click();
   await mobile.getByRole("heading", { name: "Your booking is confirmed" }).waitFor();
-  const { rows: [cash] } = await database.query("select id, total, tax, terms_url, additional_contact from bookings where email = $1", [email]);
-  assert.equal(cash.total, 7575);
-  assert.equal(cash.tax, 75);
+  const { rows: [cash] } = await database.query("select id, total, tax, terms_url, additional_contact, lines from bookings where email = $1", [email]);
+  assert.equal(cash.total, 18180);
+  assert.equal(cash.tax, 180);
+  const extrasByUnit = cash.lines.filter((line) => line.attachedTo).map((line) => [line.id, line.attachedTo.unit]);
+  assert.deepEqual(extrasByUnit, [[stain, 1], [odor, 1], [stain, 2]]);
   assert.equal(cash.terms_url, termsUrl);
   assert.deepEqual(cash.additional_contact, { apartment: "4B", secondaryEmail: "backup@example.test" });
   await mobile.close();
@@ -235,7 +252,7 @@ try {
   await operate(operator.context, { action: "cash-received", bookingId: cash.id });
   assert.equal((await list(customer.context))[0].paymentStatus, "paid");
   const { rows: [reminder] } = await database.query("select available_at from notifications where booking_id = $1 and event = 'repeat_reminder' limit 1", [cash.id]);
-  assert.ok(new Date(reminder.available_at) > new Date(day(60)));
+  assert.equal(reminder, undefined);
   console.log("Passed role isolation, one-time sign-in, rescheduling, and job lifecycle checks");
 
   const card = {
@@ -244,6 +261,8 @@ try {
     email, phone: "+15550000000", address: "100 Fixture Street", notes: "", smsConsent: false,
     termsAccepted: true, termsUrl, paymentMethod: "card",
   };
+  await details(await book({ ...card, extras: [stain] }), 422);
+  await details(await book({ ...card, items: [{ id: item, quantity: 1, unitExtras: [[stain, stain]] }] }), 422);
   await details(await book({ ...card, expectedTotal: 7400 }), 409);
   const parallel = await Promise.all([book(card), book({ ...card, requestId: randomUUID() })]);
   assert.deepEqual(parallel.map((response) => response.status).sort(), [201, 409]);
@@ -278,10 +297,10 @@ try {
   assert.equal((await worker(false)).status, 401);
   for (let i = 0; i < 3; i++) assert.equal((await worker(true)).status, 200);
   const { rows: [retried] } = await database.query(
-    "select id from notifications where channel = 'sms' and attempts = 1 and delivered_at is null and event <> 'repeat_reminder' limit 1",
+    "select id from notifications where channel = 'sms' and attempts = 1 and delivered_at is null and failed_at is null and lease_until is null and event <> 'repeat_reminder' limit 1",
   );
   assert.ok(retried);
-  await database.query("update notifications set available_at = now() where id = $1", [retried.id]);
+  await database.query("update notifications set available_at = now() - interval '1 minute' where id = $1", [retried.id]);
   assert.equal((await worker(true)).status, 200);
   const { rows: [delivered] } = await database.query("select delivered_at, attempts from notifications where id = $1", [retried.id]);
   assert.ok(delivered.delivered_at);

@@ -51,7 +51,13 @@ export const appointmentWindows = pgTable("appointment_windows", {
   check("window_chronological", sql`${table.endsAt} > ${table.startsAt}`),
 ]);
 
-export type BookingLine = { id: string; name: string; quantity: number; unitPrice: number };
+export type BookingLine = {
+  id: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  attachedTo?: { itemId: string; itemName: string; unit: number };
+};
 
 export const bookings = pgTable("bookings", {
   id: uuid().defaultRandom().primaryKey(),

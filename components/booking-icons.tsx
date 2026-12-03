@@ -7,6 +7,7 @@ export function BookingIcon({ kind, size = 44 }: { kind: string; size?: number }
     wind: <path d="M8 18h22a5 5 0 1 0-5-5M8 26h30a5 5 0 1 1-5 5M8 34h14" />,
     shield: <path d="M24 8l13 5v10c0 8-4 13-13 17-9-4-13-9-13-17V13l13-5zM18 24l4 4 8-8" />,
     calendar: <><rect x="7" y="10" width="34" height="30" rx="4" /><path d="M7 20h34M16 6v8M32 6v8" /></>,
+    check: <><circle cx="24" cy="24" r="19" /><path d="m15 24 6 6 12-12" /></>,
     brand: <path d="M24 6v12m0 12v12M6 24h12m12 0h12" />,
   };
   return <svg width={size} height={size} viewBox="0 0 48 48" fill="none" stroke="currentColor"

@@ -17,9 +17,11 @@ export const bookingInput = coverageQuery.extend({
   requestId: uuid,
   paymentMethod: z.enum(["cash", "card"]).optional(),
   windowId: uuid,
-  frequencyId: uuid,
-  items: z.array(z.object({ id: uuid, quantity: z.number().int().positive() })).min(1).max(100),
-  extras: z.array(uuid).max(100),
+  frequencyId: uuid.optional(),
+  items: z.array(z.object({
+    id: uuid, quantity: z.number().int().positive(), unitExtras: z.array(z.array(uuid).max(50)).max(100).optional(),
+  })).min(1).max(100),
+  extras: z.array(uuid).max(100).optional(),
   expectedTotal: z.number().int().min(0).max(2147483647),
   name: z.string().trim().min(1).max(160),
   email: z.email().max(254).transform((email) => email.toLowerCase()),
@@ -110,14 +112,25 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
       if (occupied >= window.capacity) throw new BookingError("That window is full. Check availability again.", 409);
     }
 
+    if (input.extras?.length) throw new BookingError("Attach extras to individual items before booking.", 422);
     const requested = [
       { id: input.serviceId, kind: "service", quantity: 1 },
-      { id: input.frequencyId, kind: "frequency", quantity: 1 },
-      ...input.items.map((item) => ({ ...item, kind: "item" })),
-      ...input.extras.map((id) => ({ id, kind: "extra", quantity: 1 })),
+      ...(input.frequencyId ? [{ id: input.frequencyId, kind: "frequency", quantity: 1 }] : []),
+      ...input.items.map(({ id, quantity }) => ({ id, quantity, kind: "item" })),
     ];
-    const ids = requested.map(({ id }) => id);
-    if (new Set(ids).size !== ids.length) throw new BookingError("A catalog entry was selected twice.", 422);
+    const mainIds = requested.map(({ id }) => id);
+    if (new Set(mainIds).size !== mainIds.length) throw new BookingError("A catalog entry was selected twice.", 422);
+    for (const item of input.items) {
+      if (item.unitExtras && item.unitExtras.length !== item.quantity) {
+        throw new BookingError("Choose extras for individual items in your booking.", 422);
+      }
+      if (item.unitExtras?.some((ids) => new Set(ids).size !== ids.length)) {
+        throw new BookingError("An extra can only be selected once for each item.", 422);
+      }
+    }
+    const extraIds = input.items.flatMap((item) => item.unitExtras?.flat() ?? []);
+    if (extraIds.length > 1000) throw new BookingError("Too many extras in one booking.", 422);
+    const ids = [...new Set([...mainIds, ...extraIds])];
     const rows = await tx.select().from(catalog).where(and(eq(catalog.active, true), inArray(catalog.id, ids)))
       .orderBy(asc(catalog.id)).for("share");
     const catalogById = new Map(rows.map((row) => [row.id, row]));
@@ -128,11 +141,24 @@ export async function reserve(input: z.infer<typeof bookingInput>) {
       }
       return { id, name: row.name, quantity, unitPrice: row.price };
     });
+    for (const item of input.items) {
+      const parent = catalogById.get(item.id)!;
+      for (const [index, extras] of (item.unitExtras ?? []).entries()) {
+        for (const id of extras) {
+          const extra = catalogById.get(id);
+          if (!extra || extra.kind !== "extra") throw new BookingError("An extra is no longer available.", 422);
+          lines.push({
+            id, name: extra.name, quantity: 1, unitPrice: extra.price,
+            attachedTo: { itemId: item.id, itemName: parent.name, unit: index + 1 },
+          });
+        }
+      }
+    }
     const subtotal = lines.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
     if (!Number.isSafeInteger(subtotal) || subtotal > 2147483647) throw new BookingError("The total exceeds the supported amount.", 422);
     const tax = taxFor(subtotal, config.taxBasisPoints);
     const total = subtotal + tax;
-    const repeatMonths = catalogById.get(input.frequencyId)!.repeatMonths;
+    const repeatMonths = input.frequencyId ? catalogById.get(input.frequencyId)!.repeatMonths : 0;
     if (total !== input.expectedTotal) throw new BookingError("The price changed. Reload the form to review it.", 409);
 
     const card = method === "card";
